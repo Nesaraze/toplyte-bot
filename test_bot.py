@@ -126,6 +126,23 @@ def event(b, k="business_message", u=1, m=1, text="Альфа", **kw):
     b.update(x)
 
 
+def test_migrate_old_release_creates_missing_tables(b):
+    # Simulate the server: 019.sql is already marked as applied, but its
+    # Drive schema is older and the new outbox/keyword tables are absent.
+    b.q("drop table drive_outbox")
+    b.q("drop table keywords")
+    b.q("delete from migrations where name in ('020.sql','021.sql')")
+    migrate(b.con)
+    assert b.val(
+        "select count(*) from information_schema.tables "
+        "where table_schema=current_schema() and table_name in ('drive_outbox','keywords')"
+    ) == 2
+    setup(b)
+    event(b, text="old schema")
+    assert b.val("select count(*) from msgs") == 1
+    assert b.val("select count(*) from drive_outbox") == 1
+
+
 def test_trial(b):
     b.show("demo")
     assert not b.end(1)
