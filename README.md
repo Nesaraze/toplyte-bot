@@ -11,7 +11,7 @@ Python 3.12, PostgreSQL. Ключи и рабочие данные исключ�
 
 | Файл | Назначение |
 | --- | --- |
-| `core.py` | ENV/crypto (`enc`/`dec` через `DATA_KEY`), `db()`, `migrate()`, Telegram `api()`, `Store` (доступ, подключения, платежи, подарки, стирание), алерты, очередь бэкапа в Drive, keyword-скан. |
+| `core.py` | ENV/crypto (`enc`/`dec` через `DATA_KEY`), `db()`, `migrate()`, Telegram `api()`, `Store` (доступ, подключения, платежи, подарки), алерты, очередь бэкапа в Drive, keyword-скан. |
 | `main.py` | `Bot(Admin)`: маршрутизация апдейтов, `poll()`, `worker()`, `work()`, `tick()` (бэкап в Drive, дайджест), платёжный сокет, `run()`. |
 | `admin.py` | `Admin(UI)`: админ-панель, отчёты (PIL), рассылки, Google Drive-панель, `/keywords`, `/storage`, `/backup`. |
 | `archive.py` | `Archive(Store)`: чаты, события/версии, выдача медиа, экспорт (`export_ui`, `send_export_parts`). |

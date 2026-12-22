@@ -15,9 +15,6 @@ PUBLIC = (
     "stats",
     "support",
     "languages",
-    "revoke",
-    "delete_data",
-    "privacy",
 )
 HIDDEN = {
     "gdrive",
@@ -50,24 +47,19 @@ MENU = dict(
     search="Найти|Search",
     export="Экспорт|Export",
     ref="Пригласить|Invite",
-    delete_media="Удалить все медиа|Delete all media",
     settings="Настройки|Settings",
     help="Помощь|Help",
     support="Поддержка|Support",
     paysupport="Помощь по оплате|Payment support",
     terms="Условия|Terms",
-    privacy="Конфиденциальность|Privacy",
-    revoke="Удалить мои копии|Remove my copies",
     retention="После окончания доступа|After expiry",
-    delete_data="Удалить данные|Delete data",
     gdrive="Google Диск|Google Drive",
     keywords="Слова|Keywords",
     storage="Хранилище|Storage",
     backup="Бэкап|Backup",
     cancel="Отмена|Cancel",
 )
-NOTICE = """Текст личных диалогов сохраняется автоматически без согласия участников. Подписи и зашифрованные ссылки на обычные медиа сохраняются автоматически. Архив для владельца связи включает обе стороны, имена, ID, даты, все полученные версии, в том числе после удаления в Telegram. Уведомления об изменениях архивируемых сообщений не отправляются. До 30 суток от оригинала. После окончания доступа новые тексты хранятся до 7 суток при настройке владельца. Админ-панель не видит переписку. Сервер расшифровывает её для выдачи владельцу. Абсолютной защиты нет. Удаление — /delete_data. Медиа с таймером самоуничтожения скачивается сразу и хранится зашифрованной копией до конца срока архива, отключить — /settings. Резервные копии до 7 дней. Отправленные файлы остаются отдельно. Для платежей и защиты от повторного пробного периода остаются ID и учёт операций.|Private chat text is archived automatically without participant consent. Captions and encrypted references to regular media are saved automatically. The connection owner can see both sides, names, IDs, dates, and all received versions, including after Telegram deletion. Edit and deletion notifications for archived messages are not sent. Up to 30 days from the original. After access ends, new text is kept for up to 7 days according to the owner's setting. Admin UI cannot read chats. The server decrypts them for the owner. Security cannot be absolute. Erase via /delete_data. View-once media is downloaded at once and kept as an encrypted copy until the archive retention ends; disable in /settings. Backups up to 7 days. Sent files remain separate. IDs and transaction records remain for accounting and trial abuse prevention."""
-TERMS = "Архив сохраняется без согласия участников. Уведомления об изменениях архивируемых сообщений не отправляются. Пробный доступ предоставляется один раз при первом подключении, если он включён. Месячный GOLD продлевается каждые 30 дней при подтверждении в Telegram. Отмена в разделе «Мои звёзды». Пропущенные события восстановить нельзя. Споры и возвраты через /paysupport.|Archives are saved without participant consent. Edit and deletion notifications for archived messages are not sent. If enabled, a trial is granted once at first connection. Monthly GOLD renews every 30 days when confirmed. Cancel in My Stars. Missed events cannot be recovered. Disputes and refunds via /paysupport."
+TERMS = "Пробный доступ предоставляется один раз при первом подключении, если он включён. Месячный GOLD продлевается каждые 30 дней при подтверждении в Telegram. Отмена в разделе «Мои звёзды». Пропущенные события восстановить нельзя. Споры и возвраты через /paysupport.|If enabled, a trial is granted once at first connection. Monthly GOLD renews every 30 days when confirmed. Cancel in My Stars. Missed events cannot be recovered. Disputes and refunds via /paysupport."
 
 
 def gold_image():
@@ -771,66 +763,6 @@ class UI(Archive):
             self.q("update users set lang=%s where u=%s", a[0], u)
             self.context(u)
             return self.show("home")
-        if k == "privacy":
-            return self.say(
-                "Ваши данные\n\nАрхив видит владелец подключения. В админке текстов нет. Сервер расшифровывает их для показа.\n\nУдаление текущих копий — /settings\nУдаление — /delete_data|Your data\n\nOnly the connection owner sees the archive in the bot. The server decrypts it on demand.\n\nRemove current copies — /settings\nErase — /delete_data",
-                [
-                    ("Сроки и хранение|Retention", ["policy"]),
-                    ("Медиа с таймером|Timer media", ["media_policy"]),
-                ],
-                grid=[2],
-                heading=True,
-            )
-        if k == "media_policy":
-            self.back = ["settings"]
-            mode = (cons or {}).get("protected", "smart")
-            return self.say(
-                self.tr(
-                    "Медиа с таймером\n\n"
-                    "Telegram не сообщает боту срок самоуничтожения, поэтому признак — "
-                    "защита содержимого. Бот скачивает такой файл сразу и хранит копию "
-                    "зашифрованной до конца срока архива.\n\n"
-                    "· не сохранять — как раньше;\n"
-                    "· только с таймером — файлы из защищённых чатов;\n"
-                    "· все медиа — скачивать каждый файл из подключённых чатов.\n\n"
-                    "Обычные медиа хранятся как зашифрованные ссылки."
-                    "|Timer media\n\n"
-                    "Telegram never tells the bot the self-destruct delay, so protected "
-                    "content is the marker. The bot downloads such a file at once and "
-                    "keeps an encrypted copy until the archive retention ends.\n\n"
-                    "· off — previous behaviour;\n"
-                    "· timer only — files from protected chats;\n"
-                    "· all media — download every file from connected chats.\n\n"
-                    "Regular media is kept as encrypted references."
-                )
-                + "\n\n"
-                + self.tr("Сейчас|Now")
-                + " · "
-                + self.tr(
-                    {
-                        "off": "не сохранять|off",
-                        "smart": "только с таймером|timer only",
-                        "all": "все медиа|all media",
-                    }[mode]
-                ),
-                [
-                    ("Не сохранять|Off", ["media_mode", "off"]),
-                    ("Только с таймером|Timer only", ["media_mode", "smart"]),
-                    ("Все медиа|All media", ["media_mode", "all"]),
-                ],
-                grid=[1, 1, 1],
-                heading=True,
-            )
-        if k == "media_mode":
-            if not cons or a[0] not in ("off", "smart", "all"):
-                return self.show("stale")
-            self.q("update consent set protected=%s where u=%s", a[0], u)
-            return self.show("media_policy")
-        if k == "policy":
-            self.back = ["privacy"]
-            return self.say(
-                self.tr("Хранение данных\n\n|Storage\n\n") + self.tr(NOTICE), raw=True, heading=True
-            )
         if k == "terms":
             return self.say(TERMS)
         if k in ("support", "paysupport"):
@@ -840,26 +772,6 @@ class UI(Archive):
             )
         if k == "answer":
             return self.say(self.tr("Поддержка\n|Support\n") + a[0], raw=True)
-        if k == "delete_data":
-            return self.say(
-                "Удалить архив?\n\nВсе копии на сервере будут удалены. Отменить это нельзя.\n\nСкачанные файлы останутся. Ваш ID останется для учёта. Отключите бота и в Telegram.|Erase archive?\n\nServer copies will be deleted permanently. Downloads remain. Your ID remains for accounting. Disconnect in Telegram too.",
-                [
-                    ("Удалить навсегда|Erase permanently", ["erase"]),
-                    ("Что останется?|What remains?", ["policy"]),
-                ],
-                heading=True,
-            )
-        if k == "erase":
-            self.erase(u)
-            return self.say("Данные архива удалены|Archive erased")
-        if k == "revoke":
-            if not a:
-                return self.say(
-                    "Удалить текущие копии ваших сообщений в чужих архивах?|Erase current copies of your messages from other archives?",
-                    [("Подтвердить|Confirm", ["revoke", True])],
-                )
-            self.opt_out(u)
-            return self.say("Текущие копии удалены|Current copies erased")
         if k == "too_large":
             return self.say(
                 "Медиа больше 20 МБ не сохранено.|Media over 20 MB was not saved.", root=True
@@ -870,50 +782,11 @@ class UI(Archive):
             return self.send_saved(*a)
         if k == "media":
             return self.show("settings")
-        if k == "delete_media":
-            if not a:
-                return self.say(
-                    "Удалить все медиа из архива? Тексты останутся.|Delete all archived media? Text will remain.",
-                    [("Удалить|Delete", ["delete_media", True]), ("Отмена|Cancel", ["settings"])],
-                )
-            self.lock(u)
-            self.drop_media(u)
-            return self.say("Медиа удалены из архива.|Archived media deleted.")
-        if k == "media_days":
-            self.back = ["settings"]
-            if not cons:
-                return self.say("Сначала подключите архив.|Connect the archive first.")
-            if a and a[0] in (0, 7, 30):
-                self.lock(u)
-                self.q("update consent set media_days=%s where u=%s", a[0], u)
-                self.prune_media(u)
-                return self.show("media_days")
-            choices = {
-                7: "7 дней|7 days",
-                30: "30 дней|30 days",
-                0: "После отправки|After delivery",
-            }
-            return self.say(
-                self.tr("Хранение медиа · |Media retention · ")
-                + self.tr(choices[cons["media_days"]])
-                + self.tr(
-                    "\nНе дольше срока архива. Сокращение срока сразу удалит старые медиа.|\nLimited by archive expiry. Shortening retention deletes older media immediately."
-                ),
-                [(label, ["media_days", n]) for n, label in choices.items()]
-                + [(MENU["delete_media"], ["delete_media"])],
-                raw=True,
-            )
         if k == "settings" and not self.admin:
             return self.say(
-                "Настройки архива|Archive settings",
-                [
-                    ("Конфиденциальность|Privacy", ["privacy"]),
-                    ("Медиа с таймером|Timer media", ["media_policy"]),
-                    ("Хранение медиа|Media retention", ["media_days"]),
-                    (MENU["revoke"], ["revoke"]),
-                    ("Удалить архив|Erase archive", ["delete_data"]),
-                ],
-                grid=[2, 2],
+                "Настройки|Settings",
+                [("Условия|Terms", ["terms"])],
+                grid=[1],
                 heading=True,
             )
         if k == "settings":
@@ -927,14 +800,9 @@ class UI(Archive):
                         ["ads", not r["ads"]],
                     ),
                     ("Условия|Terms", ["terms"]),
-                    ("Данные|Privacy", ["privacy"]),
-                    ("Медиа с таймером|Timer media", ["media_policy"]),
-                    ("Хранение медиа|Media retention", ["media_days"]),
                     ("Срок хранения|Retention", ["retention"]),
-                    (MENU["revoke"], ["revoke"]),
-                    ("Удалить архив|Erase archive", ["delete_data"]),
                 ],
-                grid=[2, 2, 2, 2, 1],
+                grid=[2, 2, 1],
                 heading=True,
             )
         if k == "ads":
@@ -1077,10 +945,7 @@ class UI(Archive):
                 + self.tr(". Выберите чаты и сохраните.|. Choose chats and save.")
             )
             return self.say(
-                guide
-                + self.tr(
-                    "\n\n<i>Текст и ссылки на обычные медиа хранятся до 30 суток без согласия участников. Уведомления об изменениях не отправляются.</i> /privacy|\n\n<i>Text and regular media references are kept for up to 30 days without participant consent. Change notifications are not sent.</i> /privacy"
-                ),
+                guide,
                 [
                     ("Открыть настройки ↗|Open settings ↗", "tg://settings/edit"),
                     ("Проверить подключение|Check connection", ["check"]),
@@ -1134,8 +999,8 @@ class UI(Archive):
             return self.say(
                 "Помощь\n\nЧто вас интересует?|Help\n\nWhat do you need?",
                 [("Подключение|Connection", ["guide"]), ("Оплата|Payments", ["paysupport"])]
-                + menu("terms privacy support"),
-                grid=[2, 2, 1],
+                + menu("terms support"),
+                grid=[2, 2],
                 heading=True,
             )
         if k == "id":
@@ -1190,7 +1055,7 @@ class UI(Archive):
         if self.admin and k in ("buy", "promo"):
             return self.say(
                 "♾  Доступ администратора\n\nБесплатно и бессрочно. Продлевать подписку не нужно.|♾  Admin access\n\nFree forever. No renewal needed.",
-                menu("terms privacy"),
+                menu("terms"),
                 heading=True,
                 grid=[2],
             )
