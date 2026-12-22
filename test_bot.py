@@ -8,7 +8,7 @@ import pytest
 from cryptography.fernet import Fernet
 
 import core
-from core import APIError, D, db, dec, media_dir, migrate, now
+from core import APIError, D, db, dec, migrate, now
 from main import Bot
 
 FILE = b"sample-media"
@@ -188,7 +188,7 @@ def test_archive(b):
         pass
 
 
-def test_privacy(b):
+def test_archive_without_peer_consent(b):
     link(b, on=False)
     event(b)
     assert not b.val("select count(*) from msgs")
@@ -220,8 +220,6 @@ def test_privacy(b):
     b.show("detail", 1)
     b.show("file", [0, 10**11, 0], "json")
     assert "Альфа" not in str(b.out) and "sendDocument" not in str(b.out)
-    b.erase(2)
-    assert not b.event(1)
 
 
 def test_expiry(b):
@@ -378,13 +376,11 @@ def test_expired_order(b):
     assert "sendInvoice" not in str(b.out)
 
 
-def test_peer_opt_out_does_not_block_archive_and_ads(b):
+def test_archive_and_ads(b):
     setup(b)
     event(b)
-    b.context(2)
-    b.show("revoke", True)
     event(b, m=2)
-    assert b.val("select count(*) from msgs") == 1
+    assert b.val("select count(*) from msgs") == 2
     b.context(1)
     b.show("ads", True)
     b.context(3)
@@ -439,7 +435,7 @@ def test_update_payment(b):
     assert b.end(1) == now() + 10 * D
 
 
-def test_erase_and_block(b):
+def test_block_and_unblock(b):
     setup(b)
     event(b)
     b.context(3)
@@ -448,11 +444,6 @@ def test_erase_and_block(b):
     b.clock[0] += D
     b.tick()
     assert b.allowed(1)
-    b.erase(1)
-    for t in ("msgs", "events", "dialogs", "jobs", "links", "consent"):
-        assert not b.val("select count(*) from " + t)
-    setup(b)
-    assert b.end(1) == now() + 2 * D
 
 
 def test_owner_export_format_and_scope(b):
@@ -632,8 +623,6 @@ def test_lifetime_admin(b):
     assert "Free forever" in b.out[-1][1]["caption"]
     msg(b, 3, "/admin")
     assert len(b.out[-1][1]["reply_markup"]["keyboard"]) == 10
-    b.erase(3)
-    assert not b.allowed(3)
 
 
 def test_mobile_cards(b):
@@ -656,7 +645,15 @@ def test_mobile_cards(b):
 def test_short_setup(b):
     msg(b, 1, "/start")
     click(b, 1, "🔗 Подключить")
-    assert "30 суток" in b.out[-1][1]["text"]
+    text = b.out[-1][1]["text"]
+    assert "Как подключить бота" in text
+    for old_text in (
+        "30 суток",
+        "согласия участников",
+        "Уведомления об изменениях",
+        "/privacy",
+    ):
+        assert old_text not in text
     assert "Включить архив" not in str(b.out[-1])
     assert not b.agreed(1)
     assert not b.end(1)
@@ -674,10 +671,6 @@ def test_legacy_preferences_do_not_block_archive(b):
     b.q("insert into dialogs values(1,2,%s,'1')", now())
     event(b, m=2)
     assert b.val("select count(*) from msgs") == 2
-    b.erase(2)
-    assert not b.val("select count(*) from msgs")
-    event(b, m=3)
-    assert b.val("select count(*) from msgs") == 1
 
 
 def test_settings_fallback(b):
@@ -713,7 +706,7 @@ def test_hide_identifiers(b):
 def test_media_album(b):
     setup(b)
     msg(b, 1, "/settings")
-    assert "Медиа с таймером" in str(b.out[-1])
+    assert "Медиа с таймером" not in str(b.out[-1])
     event(
         b,
         m=1,
@@ -736,12 +729,9 @@ def test_media_album(b):
     ]
     assert sent[0][1]["photo"] == "large"
     assert b"large" not in b.val("select media from events where id=1")
-    b.context(1)
-    b.erase(1)
-    assert not b.val("select count(*) from events")
 
 
-def test_media_limits(b):
+def test_timer_media_is_saved_without_a_setting(b):
     setup(b)
     event(b, text="Секрет", has_protected_content=True)
     assert not b.val("select count(*) from events")
@@ -756,20 +746,17 @@ def test_media_limits(b):
     b.deliver_media(1)
     assert b.out[-1][0] == "sendPhoto"
     assert b.out[-1][1]["files"]["photo"][0] == "view_once.jpg"
-    # Opting out restores the previous behaviour: nothing is downloaded.
-    b.q("update consent set protected='off' where u=1")
+    # Legacy values cannot disable timer capture or shorten media retention.
+    b.q("update consent set protected='off', media_days=0 where u=1")
     event(b, m=2, text=None, video={"file_id": "temp", "ttl_seconds": 1})
     event(b, m=3, text=None, video_note={"file_id": "temp"}, is_view_once=True)
-    assert b.val("select count(*) from events") == 1
-    assert b.val("select count(*) from media_cache") == 1
-    # "all" caches ordinary media too.
-    b.q("update consent set protected='all' where u=1")
+    assert b.val("select count(*) from events") == 3
+    assert b.val("select count(*) from media_cache") == 3
+    # Ordinary media remains a Telegram reference, not a local download.
     event(b, m=4, text=None, sticker={"file_id": "ok"})
-    assert b.val("select count(*) from media_cache") == 2
-    b.context(1)
-    b.erase(1)
-    assert not b.val("select count(*) from media_cache")
-    assert not list(media_dir().iterdir())
+    assert b.val("select count(*) from events") == 4
+    assert b.val("select count(*) from media_cache") == 3
+    assert not dec(b.val("select media from events where id=4"))[2]
 
 
 def test_voice_delivery(b):
@@ -914,19 +901,31 @@ def test_stats_views(b):
     assert "Сообщений собеседника   6" in str(b.out[-1])
 
 
-def test_media_policy(b):
+def test_removed_settings_are_unavailable(b):
     setup(b)
-    assert b.agreed(1)["protected"] == "smart"
     msg(b, 1, "/settings")
-    assert "Медиа с таймером" in str(b.out[-1])
-    b.show("media_policy")
-    assert "Сейчас" in str(b.out[-1])
-    b.show("media_mode", "off")
-    assert b.agreed(1)["protected"] == "off"
-    b.show("media_mode", "all")
-    assert b.agreed(1)["protected"] == "all"
-    b.show("media_mode", "sometimes")
-    assert b.agreed(1)["protected"] == "all"
+    settings = str(b.out[-1])
+    for label in (
+        "Конфиденциальность",
+        "Медиа с таймером",
+        "Хранение медиа",
+        "Удалить мои копии",
+        "Удалить архив",
+    ):
+        assert label not in settings
+    for screen in (
+        "privacy",
+        "policy",
+        "media_policy",
+        "media_mode",
+        "media_days",
+        "delete_media",
+        "delete_data",
+        "erase",
+        "revoke",
+    ):
+        b.show(screen)
+        assert "Недоступно" in str(b.out[-1]) or "Unavailable" in str(b.out[-1])
 
 
 def test_minimal_prime(b):
@@ -940,9 +939,6 @@ def test_minimal_prime(b):
         "stats",
         "support",
         "languages",
-        "revoke",
-        "delete_data",
-        "privacy",
     )
     msg(b, 1, "/start")
 
@@ -1384,18 +1380,14 @@ def test_history_does_not_read_message_bodies(b, monkeypatch):
     assert "revised" in b.out[-1][1]["text"]
 
 
-def test_privacy_delete_does_not_create_peer_opt_out(b):
+def test_removed_revoke_does_not_block_archive(b):
     setup(b)
     event(b)
-    b.q("update users set blocked=true where u=2")
-    b.context(2)
-    b.show("revoke")
-    click(b, 2, "Confirm")
-    assert not b.val("select mode from archive_preferences where p=2")
-    assert not b.val("select count(*) from msgs where p=2")
+    msg(b, 2, "/revoke")
+    assert "Недоступно" in str(b.out[-1]) or "Unavailable" in str(b.out[-1])
     b.context(1)
     event(b, m=2)
-    assert b.val("select count(*) from msgs where p=2") == 1
+    assert b.val("select count(*) from msgs where p=2") == 2
 
 
 def test_gift_claim_and_refund(b):
@@ -1743,14 +1735,23 @@ def test_directory(b):
     assert "User · 2" in str(b.out[-1])
 
 
-def test_privacy_menu(b):
+def test_removed_commands_are_unavailable(b):
     from ui import MENU, PUBLIC
 
     setup(b)
-    for uid in (1, 2):
-        b.context(uid)
-        for screen in ("offline", "settings"):
-            b.show(screen)
-            for cmd in ("revoke", "delete_data", "privacy"):
-                assert cmd in PUBLIC and len(MENU[cmd].split("|")) == 2
-                assert "/" + cmd not in str(b.out[-1])
+    removed = (
+        "privacy",
+        "policy",
+        "media_policy",
+        "media_mode",
+        "media_days",
+        "delete_media",
+        "delete_data",
+        "erase",
+        "revoke",
+    )
+    assert not set(removed) & set(PUBLIC)
+    assert not set(removed) & set(MENU)
+    for cmd in removed:
+        msg(b, 1, "/" + cmd)
+        assert "Недоступно" in str(b.out[-1]) or "Unavailable" in str(b.out[-1])

@@ -535,11 +535,10 @@ class Store:
     def drop_media(self, u, expired=False, msg_id=None):
         rows = self.q(
             """with targets as (
-          select e.id,e.media from events e join msgs m on m.id=e.msg left join consent c on c.u=m.u
+          select e.id,e.media from events e join msgs m on m.id=e.msg
           where e.media is not null and (%s::bigint is null or m.u=%s)
           and (%s::bigint is null or m.id=%s)
-          and (not %s or m.expiry<=%s or m.t+coalesce(nullif(c.media_days,0),30)*86400<=%s
-               or (c.media_days=0 and e.media_sent)) for update of e)
+          and (not %s or m.expiry<=%s or m.t+30*86400<=%s) for update of e)
           update events e set media=null,saved=false from targets t where e.id=t.id returning t.media""",
             u,
             u,
@@ -559,9 +558,9 @@ class Store:
 
         if msg_id is None:
             for row in self.q(
-                """select token from media_cache mc left join consent c on c.u=mc.owner_id
-                where (%s::bigint is null or mc.owner_id=%s)
-                and (not %s or created+coalesce(nullif(c.media_days,0),30)*86400<=%s)""",
+                """select token from media_cache
+                where (%s::bigint is null or owner_id=%s)
+                and (not %s or created+30*86400<=%s)""",
                 u,
                 u,
                 expired,
@@ -585,15 +584,14 @@ class Store:
             self.q("update events set delivered=true where id=%s", row["id"])
             self.job(u, ["deliver_media", row["id"]], c, delay=1)
 
-    def rescue(self, u, c, reply, a):
+    def rescue(self, u, c, reply):
         """Keep media the owner replied to before Telegram destroys it.
 
         View-once content never arrives as its own business update, so the
-        replied-to message is the last place the file is still readable. A file
-        we already archived is left alone unless it carries a risk marker or the
-        owner asked to keep everything.
+        replied-to message is the last place the file is still readable. Timer
+        media is always captured; already archived ordinary media is left alone.
         """
-        if not isinstance(reply, dict) or a["protected"] == "off":
+        if not isinstance(reply, dict):
             return
         media = attachment(reply)
         if not media or not self.allowed(u):
@@ -604,7 +602,7 @@ class Store:
             c,
             reply.get("message_id"),
         )
-        if known and not timer(reply) and a["protected"] != "all":
+        if known and not timer(reply):
             return
         try:
             saved = self.capture(reply, media, u)
@@ -777,19 +775,16 @@ class Store:
                 ts = None
             else:
                 if k == "new" and x.get("from", {}).get("id") == u:
-                    self.rescue(u, c, x.get("reply_to_message"), a)
+                    self.rescue(u, c, x.get("reply_to_message"))
                 has_media = any(key in x for key in MEDIA)
                 mark = timer(x)
-                # Protected content is the only view-once signal Telegram exposes,
-                # so such media is kept when the owner opted in. Protected text is
-                # still skipped, exactly as before.
+                # Timer media is always captured before Telegram destroys it.
+                # Protected text without media is still skipped.
                 if any(x.get(i) for i in SKIP_FLAGS) or (
-                    x.get("has_protected_content") and not (has_media and a["protected"] != "off")
+                    x.get("has_protected_content") and not has_media
                 ):
                     return
                 if has_media:
-                    if mark and a["protected"] == "off":
-                        return
                     media = attachment(x)
                     if (
                         not media
@@ -798,7 +793,7 @@ class Store:
                         or not active
                     ):
                         return
-                    if mark or a["protected"] == "all":
+                    if mark:
                         try:
                             if any(
                                 (obj.get("file_size") or 0) > MAX_MEDIA_BYTES for obj in objects(x)
@@ -886,7 +881,7 @@ class Store:
                 )
             ):
                 self.job(u, ["deliver_media", e], c, delay=3)
-            if e and k == "new" and author == u and a["protected"] != "off":
+            if e and k == "new" and author == u:
                 # The owner answered without opening the view-once copy: bring it in.
                 self.pending_media(u, c, p, x["date"])
 
@@ -1044,42 +1039,6 @@ class Store:
             self.reward(u, "pay", charge)
         self.job(u, ["claim", info["claim"]] if info.get("gift") else ["paid", o["target"]])
         return True
-
-    def opt_out(self, u):
-        self.q("delete from html_consent where u=%s", u)
-        self.q("select pg_advisory_xact_lock(%s)", u)
-        # Delete existing copies on an explicit request, but do not create a
-        # persistent peer opt-out: archiving does not require peer consent.
-        for table in ("dialogs", "msgs", "pending_deletes"):
-            self.q("delete from " + table + " where p=%s", u)
-
-    def erase(self, u):
-        self.lock(u)
-        self.drop_media(u)
-        for table in (
-            "weekly",
-            "handles",
-            "starts",
-            "pending_deletes",
-            "jobs",
-            "buttons",
-            "msgs",
-            "consent",
-            "dialogs",
-            "links",
-            "tickets",
-            "warnings",
-        ):
-            self.q("delete from " + table + " where u=%s", u)
-        self.q("update orders set status='cancelled' where u=%s and status='open'", u)
-        self.opt_out(u)
-        self.q(
-            "update users set state=null,ads=false,src=null,sponsor=null,code=%s where u=%s",
-            token(),
-            u,
-        )
-        self.q("update users set sponsor=null where sponsor=%s", u)
-
 
 # Local Stars bridge. Kernel credentials authenticate both ends.
 class PeerError(RuntimeError):

@@ -181,7 +181,7 @@ class Bot(Admin):
                 return
             if self.val(
                 "select 1 from throttle where u=%s and until_t>%s", u, now()
-            ) and cmd not in ("delete_data", "privacy", "paysupport"):
+            ) and cmd != "paysupport":
                 return
             if r["state"] or r["muted"]:
                 self.q("update users set state=null,muted=false where u=%s", u)
@@ -266,10 +266,6 @@ class Bot(Admin):
             ):
                 act = ["home"]
             if r["blocked"] and act[0] not in (
-                "delete_data",
-                "revoke",
-                "erase",
-                "privacy",
                 "support",
                 "paysupport",
                 "input",
@@ -281,7 +277,7 @@ class Bot(Admin):
                 with self.con.transaction():
                     if act[0] == "input":
                         return self.input(*act[1:])
-                    if act[0] in ("ads", "revoke"):
+                    if act[0] == "ads":
                         self.back = ["settings"]
                     if act[0] == "accept":
                         self.back = ["connect"]
@@ -302,8 +298,6 @@ class Bot(Admin):
                         "support",
                         "admin",
                         "settings",
-                        "media_days",
-                        "delete_media",
                         "help",
                         "languages",
                         "premium",
@@ -326,16 +320,12 @@ class Bot(Admin):
                         "demo",
                         "retention",
                         "accept",
-                        "privacy",
-                        "policy",
                         "terms",
                         "view",
                         "list",
                         "languages",
-                        "delete_data",
                         "check",
                         "purchases",
-                        "revoke",
                     ):
                         self.edit_id = m.get("message_id")
                         self.photo = bool(m.get("photo") or m.get("video") or m.get("animation"))
