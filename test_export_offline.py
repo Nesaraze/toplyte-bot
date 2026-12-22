@@ -138,7 +138,7 @@ class ExportTests(unittest.TestCase):
 
     def test_select_contact_and_both_formats(self):
         menu = self.bot.export_ui("export")
-        self.assertEqual({action[1] for _, action in menu}, {8, 9})
+        self.assertEqual({action[1] for _, action in menu}, {8, 9, 10})
         formats = self.bot.export_ui("export_chat", 8, self.bot.c)
         self.assertEqual([label for label, _ in formats], ["TXT", "JSON"])
         for _, act in formats:
@@ -157,7 +157,6 @@ class ExportTests(unittest.TestCase):
                 "other contact",
                 "attachment",
                 "pending delete",
-                "opted out",
             ):
                 self.assertNotIn(excluded, value)
             if name.endswith(".json"):
@@ -174,13 +173,15 @@ class ExportTests(unittest.TestCase):
         self.bot.export_ui("export_send", 8, self.bot.c, "json")
         self.assertEqual((self.bot.calls, self.bot.sent), (0, []))
 
-    def test_opt_out_after_menu_and_disconnect(self):
-        self.bot.export_ui("export_chat", 8, self.bot.c)
-        self.bot.db.execute("insert into archive_preferences values(8,'deny')")
-        self.bot.export_ui("export_send", 8, self.bot.c, "json")
+    def test_deny_row_does_not_block_export_but_disconnect_does(self):
+        self.bot.export_ui("export_chat", 10, self.bot.c)
+        self.bot.export_ui("export_send", 10, self.bot.c, "json")
+        self.assertEqual(len(self.bot.sent), 1)
+        body = self.bot.sent[0][1]["files"]["document"][1].decode()
+        self.assertIn("opted out", body)
         self.bot.c = None
-        self.bot.export_ui("export_send", 8, "owner-link", "txt")
-        self.assertEqual(self.bot.sent, [])
+        self.bot.export_ui("export_send", 10, "owner-link", "txt")
+        self.assertEqual(len(self.bot.sent), 1)
 
     def test_all_messages_in_one_file_when_they_fit(self):
         for i in range(100, 650):

@@ -749,31 +749,21 @@ class Store:
         if not a or not user["trial"] or user["blocked"] or c != self.link(u):
             return
         self.q("select pg_advisory_xact_lock(%s)", p)
-        pref = self.val("select mode from archive_preferences where p=%s", p)
-        if pref == "deny":
-            return
+        # The owner's active connection is sufficient. A peer's opt-out or
+        # legacy consent row must not prevent the archive from being written.
         since = self.val("select stamp from links where c=%s and u=%s and active", c, u)
         if since is None:
             return
-        if pref == "legacy":
-            previous = self.val(
-                "select since from dialogs where u=%s and p=%s and policy='1'", u, p
-            )
-            if not previous:
-                return
-            since = max(since, previous)
         if k == "new" and self.reply_probe(u, c, x):
             return
         active = self.permanent(u) or now() < self.end(u)
         delete = k == "del"
-        events = []
-        missing = 0
         for m in x["message_ids"] if delete else [x["message_id"]]:
             msg = self.one("select * from msgs where u=%s and c=%s and p=%s and m=%s", u, c, p, m)
             media = None
             if delete:
                 if not msg or msg["expiry"] <= now():
-                    if self.val(
+                    self.val(
                         "insert into pending_deletes values(%s,%s,%s,%s,%s,%s) on conflict do nothing returning m",
                         u,
                         c,
@@ -781,8 +771,7 @@ class Store:
                         m,
                         now(),
                         upd,
-                    ):
-                        missing += 1
+                    )
                     continue
                 body = None
                 ts = None
@@ -825,8 +814,6 @@ class Store:
                 if author not in (u, p) or x["date"] < max(since, a["since"]):
                     return
                 if not active and not a["extra"]:
-                    if k == "edit" and author == p:
-                        missing += 1
                     continue
                 expiry = x["date"] + (30 if active else 7) * D
                 if (msg.get("expiry") or expiry) <= now():
@@ -889,36 +876,19 @@ class Store:
                     )
                     if late_id and media and msg["author"] == p:
                         self.job(u, ["deliver_media", late_id], c, delay=2)
-            if e and k != "new" and msg["author"] == p:
-                events.append(e)
-                if (
-                    delete
-                    and active
-                    and self.val(
-                        "select 1 from events where msg=%s and media is not null", msg["id"]
-                    )
-                ):
-                    self.job(u, ["deliver_media", e], c, delay=3)
+            if (
+                e
+                and k == "del"
+                and msg["author"] == p
+                and active
+                and self.val(
+                    "select 1 from events where msg=%s and media is not null", msg["id"]
+                )
+            ):
+                self.job(u, ["deliver_media", e], c, delay=3)
             if e and k == "new" and author == u and a["protected"] != "off":
                 # The owner answered without opening the view-once copy: bring it in.
                 self.pending_media(u, c, p, x["date"])
-        if events or missing:
-            group = "notice:" + str(p) + ":" + k
-            last = self.one(
-                "select * from jobs where u=%s and c=%s and batch is null and due>%s order by id desc limit 1 for update skip locked",
-                u,
-                c,
-                now(),
-            )
-            action = dec(last["action"]) if last else []
-            if action and action[0] == "notify" and action[-1] == group and len(action[1]) < 100:
-                self.q(
-                    "update jobs set action=%s where id=%s",
-                    enc(["notify", action[1] + events, action[2] + missing, k, group]),
-                    last["id"],
-                )
-            else:
-                self.job(u, ["notify", events, missing, k, group], c, delay=2)
 
     def has_subscription(self, u):
         return bool(
@@ -1078,10 +1048,8 @@ class Store:
     def opt_out(self, u):
         self.q("delete from html_consent where u=%s", u)
         self.q("select pg_advisory_xact_lock(%s)", u)
-        self.q(
-            "insert into archive_preferences values(%s,'deny') on conflict(p) do update set mode='deny'",
-            u,
-        )
+        # Delete existing copies on an explicit request, but do not create a
+        # persistent peer opt-out: archiving does not require peer consent.
         for table in ("dialogs", "msgs", "pending_deletes"):
             self.q("delete from " + table + " where p=%s", u)
 
