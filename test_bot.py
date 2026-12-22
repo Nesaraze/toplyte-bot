@@ -288,6 +288,18 @@ def test_admin(b):
     assert any(k == "sendPhoto" for k, v in b.out)
 
 
+def test_queued_archive_notification_is_discarded(b):
+    setup(b)
+    event(b)
+    event_id = b.val("select id from events limit 1")
+    b.job(1, ["notify", [event_id], 0, "edit"], "1")
+    b.out.clear()
+    while b.work():
+        pass
+    assert not b.out
+    assert not b.val("select count(*) from jobs")
+
+
 def test_retry(b):
     setup(b)
     b.job(1, ["answer", "test"])
@@ -349,13 +361,13 @@ def test_expired_order(b):
     assert "sendInvoice" not in str(b.out)
 
 
-def test_actor_consent_and_ads(b):
+def test_peer_opt_out_does_not_block_archive_and_ads(b):
     setup(b)
     event(b)
     b.context(2)
     b.show("revoke", True)
     event(b, m=2)
-    assert not b.val("select count(*) from msgs")
+    assert b.val("select count(*) from msgs") == 1
     b.context(1)
     b.show("ads", True)
     b.context(3)
@@ -637,17 +649,18 @@ def test_short_setup(b):
     assert b.end(1) == now() + 3 * D
 
 
-def test_prior_withdrawal(b):
+def test_legacy_preferences_do_not_block_archive(b):
     setup(b)
     b.q("insert into archive_preferences values(2,'legacy')")
     event(b)
-    assert not b.val("select count(*) from msgs")
+    assert b.val("select count(*) from msgs") == 1
     b.q("insert into dialogs values(1,2,%s,'1')", now())
     event(b, m=2)
-    assert b.val("select count(*) from msgs") == 1
+    assert b.val("select count(*) from msgs") == 2
     b.erase(2)
-    event(b, m=3)
     assert not b.val("select count(*) from msgs")
+    event(b, m=3)
+    assert b.val("select count(*) from msgs") == 1
 
 
 def test_settings_fallback(b):
@@ -759,7 +772,7 @@ def test_voice_delivery(b):
     assert [kw for method, kw in b.out if method == "sendVoice"] == [
         dict(chat_id=1, voice="voice_sample", protect_content=True)
     ]
-    assert "Голосовое сообщение" in str(b.out)
+    assert "Голосовое сообщение" not in str(b.out)
     b.context(1)
     b.deliver_media(1)
     assert b.out[-1][1]["files"]["voice"][2] == "audio/ogg"
@@ -1257,7 +1270,7 @@ def test_gold_price(b):
     assert b.val("select stars from plans where days=30 and active") == 150
 
 
-def test_group_cards(b):
+def test_group_changes_are_archived_without_notifications(b):
     setup(b)
     event(b, text="Первый", m=1)
     event(b, text="Второй", m=2)
@@ -1267,8 +1280,8 @@ def test_group_cards(b):
         b.clock[0] += 3
         while b.work():
             pass
-    text = " ".join(kw.get("text", "") for _, kw in b.out)
-    assert text.count("Первый") == text.count("Второй") == 1
+    assert not b.out
+    assert b.val("select count(*) from events") == 4
 
 
 def test_revoke_gifts_preserves_trial(b):
@@ -1354,15 +1367,18 @@ def test_history_does_not_read_message_bodies(b, monkeypatch):
     assert "revised" in b.out[-1][1]["text"]
 
 
-def test_blocked_privacy(b):
+def test_privacy_delete_does_not_create_peer_opt_out(b):
     setup(b)
     event(b)
     b.q("update users set blocked=true where u=2")
     b.context(2)
     b.show("revoke")
     click(b, 2, "Confirm")
-    assert b.val("select mode from archive_preferences where p=2") == "deny"
+    assert not b.val("select mode from archive_preferences where p=2")
     assert not b.val("select count(*) from msgs where p=2")
+    b.context(1)
+    event(b, m=2)
+    assert b.val("select count(*) from msgs where p=2") == 1
 
 
 def test_gift_claim_and_refund(b):
@@ -1590,7 +1606,7 @@ def test_schedule22(b):
     assert b.val("select max(due) from planned") == now() + D - 1
 
 
-def test_diff22(b):
+def test_diff_changes_are_archived_without_notifications(b):
     from archive import highlight
 
     assert highlight("В семь?", "В восемь?") == ("В <s>семь</s>?", "В <b>восемь</b>?")
@@ -1602,7 +1618,8 @@ def test_diff22(b):
     b.out.clear()
     while b.work():
         pass
-    assert len(b.out) == 1 and b.out[0][1]["text"].count("<blockquote>") == 2
+    assert not b.out
+    assert b.val("select count(*) from events") == 4
 
 
 def test_peer22(b):

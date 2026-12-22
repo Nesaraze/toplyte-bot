@@ -57,7 +57,7 @@ MENU = dict(
     paysupport="Помощь по оплате|Payment support",
     terms="Условия|Terms",
     privacy="Конфиденциальность|Privacy",
-    revoke="Запретить запись|Opt out",
+    revoke="Удалить мои копии|Remove my copies",
     retention="После окончания доступа|After expiry",
     delete_data="Удалить данные|Delete data",
     gdrive="Google Диск|Google Drive",
@@ -66,8 +66,8 @@ MENU = dict(
     backup="Бэкап|Backup",
     cancel="Отмена|Cancel",
 )
-NOTICE = """Текст личных диалогов с разрешения участников. Подписи и зашифрованные ссылки на обычные медиа сохраняются автоматически. Архив для владельца связи включает обе стороны, имена, ID, даты, все полученные версии, в том числе после удаления в Telegram. До 30 суток от оригинала. После окончания доступа новые тексты хранятся до 7 суток только при отдельном согласии владельца. Админ-панель не видит переписку. Сервер расшифровывает её для выдачи владельцу. Абсолютной защиты нет. Отзыв в /settings, стирание /delete_data. Медиа с таймером самоуничтожения скачивается сразу и хранится зашифрованной копией до конца срока архива, отключить — /settings. Резервные копии до 7 дней. Отправленные файлы и уведомления остаются отдельно. Для платежей и защиты от повторного пробного периода остаются ID и учёт операций.|Private chat text with permission. Automatic media storage includes captions and encrypted Telegram file references. The connection owner sees both sides, names, IDs, dates and received versions even after Telegram deletion. Up to 30 days from original. After access ends, new text is kept up to 7 days only with separate owner consent. Admin UI cannot read chats. The server decrypts for the owner. Security cannot be absolute. Revoke in /settings, erase via /delete_data. View-once media is downloaded at once and kept as an encrypted copy until retention ends; disable in /settings. Backups up to 7 days. Sent files and alerts remain separate. IDs and transaction records remain for accounting and trial abuse prevention."""
-TERMS = "Только с разрешения участников. Пробный доступ предоставляется один раз при первом подключении, если он включён. Месячный GOLD продлевается каждые 30 дней при подтверждении в Telegram. Отмена в разделе «Мои звёзды». Пропущенные события восстановить нельзя. Споры и возвраты через /paysupport.|Use only with participant permission. If enabled, a trial is granted once at first connection. Monthly GOLD renews every 30 days when confirmed. Cancel in My Stars. Missed events cannot be recovered. Disputes and refunds via /paysupport."
+NOTICE = """Текст личных диалогов сохраняется автоматически без согласия участников. Подписи и зашифрованные ссылки на обычные медиа сохраняются автоматически. Архив для владельца связи включает обе стороны, имена, ID, даты, все полученные версии, в том числе после удаления в Telegram. Уведомления об изменениях архивируемых сообщений не отправляются. До 30 суток от оригинала. После окончания доступа новые тексты хранятся до 7 суток при настройке владельца. Админ-панель не видит переписку. Сервер расшифровывает её для выдачи владельцу. Абсолютной защиты нет. Удаление — /delete_data. Медиа с таймером самоуничтожения скачивается сразу и хранится зашифрованной копией до конца срока архива, отключить — /settings. Резервные копии до 7 дней. Отправленные файлы остаются отдельно. Для платежей и защиты от повторного пробного периода остаются ID и учёт операций.|Private chat text is archived automatically without participant consent. Captions and encrypted references to regular media are saved automatically. The connection owner can see both sides, names, IDs, dates, and all received versions, including after Telegram deletion. Edit and deletion notifications for archived messages are not sent. Up to 30 days from the original. After access ends, new text is kept for up to 7 days according to the owner's setting. Admin UI cannot read chats. The server decrypts them for the owner. Security cannot be absolute. Erase via /delete_data. View-once media is downloaded at once and kept as an encrypted copy until the archive retention ends; disable in /settings. Backups up to 7 days. Sent files remain separate. IDs and transaction records remain for accounting and trial abuse prevention."""
+TERMS = "Архив сохраняется без согласия участников. Уведомления об изменениях архивируемых сообщений не отправляются. Пробный доступ предоставляется один раз при первом подключении, если он включён. Месячный GOLD продлевается каждые 30 дней при подтверждении в Telegram. Отмена в разделе «Мои звёзды». Пропущенные события восстановить нельзя. Споры и возвраты через /paysupport.|Archives are saved without participant consent. Edit and deletion notifications for archived messages are not sent. If enabled, a trial is granted once at first connection. Monthly GOLD renews every 30 days when confirmed. Cancel in My Stars. Missed events cannot be recovered. Disputes and refunds via /paysupport."
 
 
 def gold_image():
@@ -773,7 +773,7 @@ class UI(Archive):
             return self.show("home")
         if k == "privacy":
             return self.say(
-                "Ваши данные\n\nАрхив видит владелец подключения. В админке текстов нет. Сервер расшифровывает их для показа.\n\nЗапрет записи — /settings\nУдаление — /delete_data|Your data\n\nOnly the connection owner sees the archive in the bot. The server decrypts it on demand.\n\nRevoke — /settings\nErase — /delete_data",
+                "Ваши данные\n\nАрхив видит владелец подключения. В админке текстов нет. Сервер расшифровывает их для показа.\n\nУдаление текущих копий — /settings\nУдаление — /delete_data|Your data\n\nOnly the connection owner sees the archive in the bot. The server decrypts it on demand.\n\nRemove current copies — /settings\nErase — /delete_data",
                 [
                     ("Сроки и хранение|Retention", ["policy"]),
                     ("Медиа с таймером|Timer media", ["media_policy"]),
@@ -842,7 +842,7 @@ class UI(Archive):
             return self.say(self.tr("Поддержка\n|Support\n") + a[0], raw=True)
         if k == "delete_data":
             return self.say(
-                "Удалить архив?\n\nВсе копии на сервере и согласия будут удалены. Отменить это нельзя.\n\nСкачанные файлы останутся. Для запрета записи останется ваш ID. Отключите бота и в Telegram.|Erase archive?\n\nServer copies and consents will be deleted permanently. Downloads remain. Your ID remains to enforce the opt-out. Disconnect in Telegram too.",
+                "Удалить архив?\n\nВсе копии на сервере будут удалены. Отменить это нельзя.\n\nСкачанные файлы останутся. Ваш ID останется для учёта. Отключите бота и в Telegram.|Erase archive?\n\nServer copies will be deleted permanently. Downloads remain. Your ID remains for accounting. Disconnect in Telegram too.",
                 [
                     ("Удалить навсегда|Erase permanently", ["erase"]),
                     ("Что останется?|What remains?", ["policy"]),
@@ -855,11 +855,11 @@ class UI(Archive):
         if k == "revoke":
             if not a:
                 return self.say(
-                    "Остановить участие во всех чужих архивах и стереть ваши диалоги там?|Stop participating in all other archives and erase those conversations?",
+                    "Удалить текущие копии ваших сообщений в чужих архивах?|Erase current copies of your messages from other archives?",
                     [("Подтвердить|Confirm", ["revoke", True])],
                 )
             self.opt_out(u)
-            return self.say("Запись в чужие архивы запрещена|Opted out of other archives")
+            return self.say("Текущие копии удалены|Current copies erased")
         if k == "too_large":
             return self.say(
                 "Медиа больше 20 МБ не сохранено.|Media over 20 MB was not saved.", root=True
@@ -910,7 +910,7 @@ class UI(Archive):
                     ("Конфиденциальность|Privacy", ["privacy"]),
                     ("Медиа с таймером|Timer media", ["media_policy"]),
                     ("Хранение медиа|Media retention", ["media_days"]),
-                    ("Запретить запись|Opt out", ["revoke"]),
+                    (MENU["revoke"], ["revoke"]),
                     ("Удалить архив|Erase archive", ["delete_data"]),
                 ],
                 grid=[2, 2],
@@ -931,7 +931,7 @@ class UI(Archive):
                     ("Медиа с таймером|Timer media", ["media_policy"]),
                     ("Хранение медиа|Media retention", ["media_days"]),
                     ("Срок хранения|Retention", ["retention"]),
-                    ("Запретить запись|Opt out", ["revoke"]),
+                    (MENU["revoke"], ["revoke"]),
                     ("Удалить архив|Erase archive", ["delete_data"]),
                 ],
                 grid=[2, 2, 2, 2, 1],
@@ -1079,7 +1079,7 @@ class UI(Archive):
             return self.say(
                 guide
                 + self.tr(
-                    "\n\n<i>Текст и ссылки на обычные медиа хранятся до 30 суток. Выбирайте чаты с разрешения участников.</i> /privacy|\n\n<i>Text and regular media references are kept for up to 30 days. Choose chats with permission.</i> /privacy"
+                    "\n\n<i>Текст и ссылки на обычные медиа хранятся до 30 суток без согласия участников. Уведомления об изменениях не отправляются.</i> /privacy|\n\n<i>Text and regular media references are kept for up to 30 days without participant consent. Change notifications are not sent.</i> /privacy"
                 ),
                 [
                     ("Открыть настройки ↗|Open settings ↗", "tg://settings/edit"),

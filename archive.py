@@ -464,7 +464,6 @@ class Archive(Store):
                         row_number() over(partition by m.p order by m.t desc,m.id desc) as rn
                     from msgs m
                     where m.u=%s and m.c=%s and m.p>0 and m.p<>%s and m.expiry>%s
-                    and not exists(select 1 from archive_preferences p where p.p=m.p and p.mode='deny')
                 ) as recent where rn=1 order by t desc,p limit 7 offset %s""",
                     u,
                     c,
@@ -504,9 +503,9 @@ class Archive(Store):
             self.back = ["export"]
             return self.say(
                 "Выбери формат. Файл будет без шифрования: сохранённый текст без вложений, "
-                "удалённых сообщений и истории правок. Экспортируй только с разрешения собеседника."
+                "удалённых сообщений и истории правок."
                 "|Choose a format. The file is unencrypted: retained text without attachments, "
-                "deleted messages or edit history. Export only with the other participant’s permission.",
+                "deleted messages or edit history.",
                 [(f.upper(), ["export_send", peer, c, f]) for f in ("txt", "json")],
                 grid=[2],
             )
@@ -514,7 +513,7 @@ class Archive(Store):
         fmt = a[2]
         if cmd != "export_send" or fmt not in ("txt", "json"):
             return self.show("stale")
-        # Serialize export with the same peer opt-out lock used by Store.opt_out.
+        # Serialize export with the peer deletion lock used by Store.opt_out.
         self.q("select pg_advisory_xact_lock(%s)", peer)
         if self.link(u) != c or not self.allowed(u) or not self.permanent(u):
             return self.show("stale")
@@ -530,7 +529,6 @@ class Archive(Store):
                 and e.k in ('new','edit') and e.body is not null and e.media is null
                 and not exists(select 1 from events old where old.msg=m.id and (old.k='del' or old.media is not null))
                 and not exists(select 1 from pending_deletes d where d.u=m.u and d.c=m.c and d.p=m.p and d.m=m.m)
-                and not exists(select 1 from archive_preferences p where p.p=m.p and p.mode='deny')
                 order by m.t,m.id""",
                 (u, c, peer, now(), u, peer),
             )
