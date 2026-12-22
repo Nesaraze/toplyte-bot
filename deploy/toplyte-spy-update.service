@@ -1,0 +1,6 @@
+[Unit]
+Description=Toplyte spy: pull updates from GitHub and restart if changed
+
+[Service]
+Type=oneshot
+ExecStart=/opt/toplyte-spy/app/deploy/update.sh

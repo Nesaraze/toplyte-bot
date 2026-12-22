@@ -1,0 +1,11 @@
+create table bot_preferences(singleton boolean primary key default true check(singleton),trial_days int not null default 3 check(trial_days between 0 and 365));
+insert into bot_preferences default values;
+create table team(u bigint primary key references users,role text not null check(role in ('support','manager')));
+create table weekly(u bigint primary key references users,last_sent bigint not null default 0);
+create table throttle(u bigint primary key references users,until_t bigint,strikes int);
+create table planned(id bigserial primary key,creator bigint,body bytea not null,due bigint,period int check(period in (0,86400,604800)),active boolean default true);
+create table templates(id bigserial primary key, title text not null, body bytea not null);
+alter table checkout_links add column recurring boolean default false not null;
+create table renewals(charge text primary key,original text references orders(id),receipt text unique references orders(id),until_t bigint,unique(original,until_t));
+alter table planned add column confirmation text unique;
+create table reconnects(u bigint primary key references users, since_t bigint not null, attempts int not null);
