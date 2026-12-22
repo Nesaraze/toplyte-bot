@@ -1,0 +1,1233 @@
+import json
+import logging
+import os
+import secrets
+import time
+from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
+
+import httpx
+import psycopg
+from cryptography.fernet import Fernet
+from psycopg.rows import dict_row
+
+D = 86400
+POL = "2"
+logger = logging.getLogger("core")
+# Bot API refuses downloads above this size; larger files are never fetched.
+MAX_MEDIA_BYTES = 20 * 1024 * 1024
+
+MEDIA = {
+    "photo": ("sendPhoto", "Фото|Photo"),
+    "sticker": ("sendSticker", "Стикер|Sticker"),
+    "video": ("sendVideo", "Видео|Video"),
+    "video_note": ("sendVideoNote", "Кружок|Video note"),
+    "voice": ("sendVoice", "Голосовое сообщение|Voice message"),
+}
+# Telegram has no stable field for view-once media, so every known spelling is
+# checked on the message and on each media object, including extra keys.
+TIMER_FLAGS = (
+    "ttl_seconds",
+    "is_view_once",
+    "view_once",
+    "self_destruct_time",
+    "is_secret",
+    "has_protected_content",
+    "has_media_spoiler",
+)
+# Media kinds the archive does not handle yet, plus forwarded and paid posts.
+SKIP_FLAGS = (
+    "forward_origin",
+    "is_paid_post",
+    "paid_media",
+    "via_bot",
+    "sender_business_bot",
+    "is_from_offline",
+    "message_auto_delete_timer_changed",
+    "document",
+    "audio",
+    "animation",
+    "story",
+)
+
+
+def objects(x):
+    """The message itself plus every media object it carries."""
+    out = [x]
+    for kind in MEDIA:
+        value = x.get(kind)
+        out.extend(
+            v for v in (value if isinstance(value, list) else [value]) if isinstance(v, dict)
+        )
+    return out
+
+
+def timer(x):
+    """Name of the first self-destruct marker found, or None."""
+    for obj in objects(x):
+        for flag in TIMER_FLAGS:
+            if obj.get(flag):
+                return flag
+    return None
+
+
+def media_dir():
+    root = Path(os.environ.get("SPY_MEDIA", "/var/lib/toplyte-spy/media"))
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def file_url(path):
+    return "https://api.telegram.org/file/bot" + os.environ["BOT_TOKEN"] + "/" + path
+
+
+def attachment(x):
+    kinds = [key for key in MEDIA if key in x]
+    if len(kinds) != 1 or x.get("text"):
+        return
+    kind = kinds[0]
+    item = x[kind]
+    if kind == "photo":
+        if not isinstance(item, list) or not item or not all(isinstance(y, dict) for y in item):
+            return
+        item = max(item, key=lambda y: y.get("width", 0) * y.get("height", 0))
+    if (
+        not isinstance(item, dict)
+        or not isinstance(item.get("file_id"), str)
+        or not item["file_id"]
+    ):
+        return
+    return kind, item["file_id"]
+
+
+def now():
+    return int(time.time())
+
+
+def date(t):
+    return datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d %H:%M:%S UTC") if t else "—"
+
+
+def token():
+    return secrets.token_urlsafe(15)
+
+
+@lru_cache(maxsize=1)
+def _cipher(key):
+    return Fernet(key)
+
+
+def enc(x):
+    return _cipher(os.environ["DATA_KEY"]).encrypt(json.dumps(x, ensure_ascii=False).encode())
+
+
+def dec(x):
+    return json.loads(_cipher(os.environ["DATA_KEY"]).decrypt(x))
+
+
+def seal(raw):
+    return _cipher(os.environ["DATA_KEY"]).encrypt(raw)
+
+
+def unseal(blob):
+    return _cipher(os.environ["DATA_KEY"]).decrypt(blob)
+
+
+def db():
+    return psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row, autocommit=True)
+
+
+def refund_key(kind, p):
+    import hashlib
+
+    if kind == "refund":
+        return hashlib.sha256(p["telegram_payment_charge_id"].encode()).digest()
+
+
+def review_key(kind, u, p):
+    import hashlib
+
+    fields = [
+        kind,
+        u,
+        p["invoice_payload"],
+        p["telegram_payment_charge_id"],
+        p["currency"],
+        p["total_amount"],
+    ]
+    if kind == "paid":
+        fields.extend([p.get("recurring", False), p.get("until_t")])
+    return hashlib.sha256(
+        json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+    ).digest()
+
+
+def rekey_review(con):
+    # v25 included transport-only metadata. Keep the original encrypted packet.
+    with con.cursor(name="old_reviews") as rows:
+        rows.execute("select * from prime_review")
+        for r in rows:
+            kind, u, p = dec(r["packet"])
+            key = review_key(kind, u, p)
+            ref = refund_key(kind, p)
+            if key == r["digest"]:
+                if ref:
+                    con.execute("update prime_review set refund_key=%s where digest=%s", (ref, key))
+                continue
+            con.execute(
+                """insert into prime_review values(%s,%s,%s,%s,%s,%s)
+            on conflict(digest) do update set first_seen=least(prime_review.first_seen,excluded.first_seen),
+            last_seen=greatest(prime_review.last_seen,excluded.last_seen),attempts=prime_review.attempts+excluded.attempts""",
+                (key, r["packet"], r["first_seen"], r["last_seen"], r["attempts"], ref),
+            )
+            con.execute("delete from prime_review where digest=%s", (r["digest"],))
+
+
+def migrate(con):
+    with con.transaction():
+        con.execute("create table if not exists migrations(name text primary key)")
+        for f in sorted(Path(__file__).parent.glob("[0-9]*.sql")):
+            if con.execute(
+                "insert into migrations values(%s) on conflict do nothing returning name", (f.name,)
+            ).fetchone():
+                con.execute(f.read_text())
+                if f.name == "014.sql":
+                    rekey_review(con)
+
+
+class MediaTooLarge(Exception):
+    pass
+
+
+class APIError(Exception):
+    pass
+
+
+client = httpx.Client(timeout=35)
+
+
+def api(method, files=None, **args):
+    url = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/" + method
+    r = (
+        client.post(url, files=files, data=args)
+        if files
+        else client.post(
+            url,
+            json=args,
+            timeout=5 if method in ("getChat", "getFile", "answerPreCheckoutQuery") else 35,
+        )
+    )
+    data = r.json()
+    if not data.get("ok"):
+        raise APIError(r.status_code, data.get("parameters", {}).get("retry_after", 5))
+    return data["result"]
+
+
+class Store:
+    def __init__(self, con, name, send=api):
+        self.reply_tests = {}
+        self.test_peers = {}
+        self.con = con
+        self.name = name
+        self.send = send
+        self.pay_send = None
+
+    def alert(self, key, message):
+        if self.val(
+            "insert into alerts values(%s,%s) on conflict(k) do update set at_time=excluded.at_time where alerts.at_time<=excluded.at_time-3600 returning k",
+            key,
+            now(),
+        ):
+            for uid in os.environ["ADMIN_IDS"].split(","):
+                if self.user(int(uid)):
+                    self.job(int(uid), ["alert", message])
+
+    def drive_enqueue(self, msg, ts, body, media, event):
+        """Queue a decrypted line (and its media) for the Google Drive backup.
+
+        Backup bookkeeping must never break message ingestion: every error is
+        logged and swallowed here, while the flush pipeline reports its own
+        state in the admin panel.
+        """
+        try:
+            day = datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d")
+            sender = dec(msg["who"]) if msg["author"] == msg["p"] else "Owner"
+            kind = ref = None
+            saved = False
+            if media:
+                value = dec(media)
+                kind, ref = value[0], value[1]
+                saved = len(value) > 2 and bool(value[2])
+            text = dec(body).strip() if body else ""
+            if text:
+                self.q(
+                    "insert into drive_outbox(kind,u,p,day,ts,sender,line,event) "
+                    "values('line',%s,%s,%s,%s,%s,%s,%s) on conflict do nothing",
+                    msg["u"],
+                    msg["p"],
+                    day,
+                    ts,
+                    sender,
+                    text,
+                    event,
+                )
+            if kind:
+                self.q(
+                    "insert into drive_outbox(kind,u,p,day,ts,sender,media_kind,ref,saved,event) "
+                    "values('media',%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing",
+                    msg["u"],
+                    msg["p"],
+                    day,
+                    ts,
+                    sender,
+                    kind,
+                    ref,
+                    saved,
+                    event,
+                )
+        except Exception:
+            logger.exception("drive enqueue failed")
+
+    def keyword_scan(self, msg, body):
+        """Notify admins when a tracked word appears in a monitored chat."""
+        try:
+            words = self.q("select word from keywords where u=%s", msg["u"])
+            if not words:
+                return
+            text = dec(body)
+            if not text:
+                return
+            low = text.lower()
+            peer = dec(msg["who"]) or str(msg["p"])
+            for row in words:
+                if row["word"] in low:
+                    snippet = text[:200]
+                    self.alert(
+                        f"kw:{msg['u']}:{row['word']}",
+                        f"🔔 Слово «{row['word']}» в чате {peer}: {snippet}"
+                        f"|🔔 Keyword «{row['word']}» in chat {peer}: {snippet}",
+                    )
+        except Exception:
+            logger.exception("keyword scan failed")
+
+    def handle_key(self, name):
+        import hmac
+
+        return hmac.digest(os.environ["DATA_KEY"].encode(), name.lower().encode(), "sha256").hex()
+
+    def refresh_wallet(self):
+        if self.pay_send in (None, wallet_call):
+            self.pay_send = wallet_call if wallet_ready() else None
+
+    def q(self, sql, *a):
+        return self.con.execute(sql, a)
+
+    def one(self, sql, *a):
+        return self.q(sql, *a).fetchone() or {}
+
+    def val(self, sql, *a):
+        return next(iter(self.one(sql, *a).values()), None)
+
+    def subscription_summary(self):
+        # Keep grant ordering identical to end(), including refunds and gifts.
+        from itertools import groupby
+
+        with self.con.transaction(), self.con.cursor(name="grant_summary") as cur:
+            cur.itersize = 1000
+            cur.execute("select u,t,d,revoked from grants order by u,t,id")
+            return {u: self.grant_end(rows) for u, rows in groupby(cur, key=lambda row: row["u"])}
+
+    def user(self, u):
+        return self.one("select * from users where u=%s", u)
+
+    def lock(self, u):
+        self.q("select u from users where u=%s for update", u)
+
+    def link(self, u):
+        return self.val("select c from links where u=%s and active", u)
+
+    def agreed(self, u):
+        return self.one("select * from consent where u=%s and policy=%s", u, POL)
+
+    @staticmethod
+    def grant_end(rows):
+        at = 0
+        for r in rows:
+            start = max(at, r["t"])
+            at = max(at, min(start + r["d"], r["revoked"] if r["revoked"] is not None else 10**12))
+        return at
+
+    def end(self, u):
+        return self.grant_end(self.q("select t,d,revoked from grants where u=%s order by t,id", u))
+
+    @staticmethod
+    def permanent(u):
+        return str(u) in os.getenv("ADMIN_IDS", "").split(",")
+
+    def access_label(self, u):
+        return (
+            self.tr("Бесплатно · бессрочно|Free · lifetime")
+            if self.permanent(u)
+            else date(self.end(u))
+        )
+
+    def allowed(self, u):
+        return (
+            self.agreed(u)
+            and not self.user(u)["blocked"]
+            and (self.permanent(u) or now() < self.end(u))
+        )
+
+    def job(self, u, a, c=None, b=None, delay=0):
+        self.q(
+            "insert into jobs(u,action,c,batch,due) values(%s,%s,%s,%s,%s)",
+            u,
+            enc(a),
+            c,
+            b,
+            now() + delay,
+        )
+
+    def grant(self, u, key, days):
+        self.lock(u)
+        return self.val(
+            "insert into grants values(%s,%s,%s,%s,null) on conflict do nothing returning id",
+            key,
+            u,
+            now(),
+            days * D,
+        )
+
+    def reward(self, u, trigger, charge=None):
+        s = self.user(u)["sponsor"]
+        cfg = self.one("select * from referral where id=1 for update")
+        if not s or cfg["trigger_name"] != trigger or not cfg["days"]:
+            return
+        if self.val("select count(*) from rewards where u=%s", s) >= cfg["cap"]:
+            return
+        if self.val(
+            "insert into rewards values(%s,%s,%s) on conflict do nothing returning u", u, s, charge
+        ):
+            self.grant(s, "ref" + str(u), cfg["days"])
+
+    def connect(self, x):
+        u = x["user"]["id"]
+        c = x["id"]
+        if x["user_chat_id"] != u or not self.user(u):
+            return
+        self.lock(u)
+        old = self.one("select * from links where c=%s", c)
+        if old and (old["u"] != u or x["date"] < old["stamp"]):
+            return
+        live = self.link(u)
+        if (
+            live
+            and live != c
+            and x["is_enabled"]
+            and self.val("select stamp from links where c=%s", live) > x["date"]
+        ):
+            return
+        if (
+            not live
+            and x["is_enabled"]
+            and self.val("select 1 from links where u=%s and stamp>%s limit 1", u, x["date"])
+        ):
+            return
+        if live and (live == c or x["is_enabled"]) and (live != c or not x["is_enabled"]):
+            self.q("update links set active=false where c=%s", live)
+            self.q("delete from jobs where u=%s and c=%s", u, live)
+            if not x["is_enabled"]:
+                self.job(u, ["offline"])
+        self.q(
+            "insert into links values(%s,%s,%s,%s) on conflict(c) do update set active=excluded.active,stamp=excluded.stamp",
+            c,
+            u,
+            x["is_enabled"],
+            x["date"],
+        )
+        if x["is_enabled"] and not self.user(u)["blocked"] and not self.agreed(u) and live != c:
+            self.q(
+                "insert into consent(u,since,extra,policy,media_since) values(%s,%s,false,%s,%s) on conflict(u) do update set since=excluded.since,extra=false,policy=excluded.policy,media_since=excluded.media_since",
+                u,
+                now(),
+                POL,
+                now(),
+            )
+        if x["is_enabled"] and self.agreed(u) and not self.user(u)["blocked"]:
+            if self.val(
+                "update users set trial=%s where u=%s and trial is null returning u", now(), u
+            ):
+                if not self.permanent(u):
+                    duration = self.val("select trial_days from bot_preferences")
+                    if duration:
+                        self.grant(u, "trial" + str(u), duration)
+                self.reward(u, "connect")
+            elif live != c and not self.permanent(u):
+                count = self.val(
+                    """insert into reconnects values(%s,%s,1)
+                    on conflict(u) do update set
+                    attempts=case when reconnects.since_t<=excluded.since_t-3600 then 1 else reconnects.attempts+1 end,
+                    since_t=case when reconnects.since_t<=excluded.since_t-3600 then excluded.since_t else reconnects.since_t end
+                    returning attempts""",
+                    u,
+                    now(),
+                )
+                if count == 3:
+                    self.alert(
+                        "trial_reconnect",
+                        f"Три переподключения за час · {u}. Повторный пробный доступ не выдан.|Three reconnects within an hour · {u}. No extra trial issued.",
+                    )
+
+    def capture(self, x, media, owner):
+        """Fetch self-destruct media now: its Telegram reference dies with the timer."""
+        kind, fid = media
+        try:
+            info = self.send("getFile", file_id=fid)
+        except (APIError, httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(info, dict):
+            return None
+        path = info.get("file_path")
+        size = info.get("file_size") or 0
+        if size > MAX_MEDIA_BYTES:
+            raise MediaTooLarge
+        if not path:
+            return None
+        try:
+            response = client.get(file_url(path), timeout=120)
+            response.raise_for_status()
+            raw = response.content
+        except (httpx.HTTPError, ValueError, KeyError, AttributeError):
+            return None
+        if len(raw) > MAX_MEDIA_BYTES:
+            raise MediaTooLarge
+        if not raw:
+            return None
+        name = token()
+        try:
+            (media_dir() / (name + ".bin")).write_bytes(seal(raw))
+        except OSError:
+            return None
+        self.q(
+            "insert into media_cache(token,kind,size,name,created,owner_id) "
+            "values(%s,%s,%s,%s,%s,%s) on conflict do nothing",
+            name,
+            kind,
+            len(raw),
+            Path(path).name,
+            now(),
+            owner,
+        )
+        return [kind, name, True]
+
+    def prune_media(self, u=None):
+        self.drop_media(u, expired=True)
+
+    def unlink_media(self, token_name):
+        try:
+            (media_dir() / (token_name + ".bin")).unlink(missing_ok=True)
+        except OSError:
+            self.q("update media_cache set created=0 where token=%s", token_name)
+            return
+        self.q("delete from media_cache where token=%s", token_name)
+
+    def drop_media(self, u, expired=False, msg_id=None):
+        rows = self.q(
+            """with targets as (
+          select e.id,e.media from events e join msgs m on m.id=e.msg left join consent c on c.u=m.u
+          where e.media is not null and (%s::bigint is null or m.u=%s)
+          and (%s::bigint is null or m.id=%s)
+          and (not %s or m.expiry<=%s or m.t+coalesce(nullif(c.media_days,0),30)*86400<=%s
+               or (c.media_days=0 and e.media_sent)) for update of e)
+          update events e set media=null,saved=false from targets t where e.id=t.id returning t.media""",
+            u,
+            u,
+            msg_id,
+            msg_id,
+            expired,
+            now(),
+            now(),
+        ).fetchall()
+        for row in rows:
+            try:
+                value = dec(row["media"])
+            except Exception:  # Unreadable token. The cache sweep handles orphan files.
+                continue
+            if len(value) > 2 and value[2]:
+                self.unlink_media(value[1])
+
+        if msg_id is None:
+            for row in self.q(
+                """select token from media_cache mc left join consent c on c.u=mc.owner_id
+                where (%s::bigint is null or mc.owner_id=%s)
+                and (not %s or created+coalesce(nullif(c.media_days,0),30)*86400<=%s)""",
+                u,
+                u,
+                expired,
+                now(),
+            ).fetchall():
+                self.unlink_media(row["token"])
+
+    def pending_media(self, u, c, p, stamp, limit=3):
+        """Queue captured view-once files the owner has not seen yet."""
+        rows = self.q(
+            """select e.id from events e join msgs m on m.id=e.msg
+               where m.u=%s and m.c=%s and m.p=%s and e.saved and not e.delivered
+                 and e.ts<=%s order by e.ts desc,e.id desc limit %s""",
+            u,
+            c,
+            p,
+            stamp,
+            limit,
+        ).fetchall()
+        for row in rows:
+            self.q("update events set delivered=true where id=%s", row["id"])
+            self.job(u, ["deliver_media", row["id"]], c, delay=1)
+
+    def rescue(self, u, c, reply, a):
+        """Keep media the owner replied to before Telegram destroys it.
+
+        View-once content never arrives as its own business update, so the
+        replied-to message is the last place the file is still readable. A file
+        we already archived is left alone unless it carries a risk marker or the
+        owner asked to keep everything.
+        """
+        if not isinstance(reply, dict) or a["protected"] == "off":
+            return
+        media = attachment(reply)
+        if not media or not self.allowed(u):
+            return
+        known = self.val(
+            "select 1 from msgs where u=%s and c=%s and m=%s",
+            u,
+            c,
+            reply.get("message_id"),
+        )
+        if known and not timer(reply) and a["protected"] != "all":
+            return
+        try:
+            saved = self.capture(reply, media, u)
+        except MediaTooLarge:
+            self.job(u, ["too_large"], c)
+            return
+        if saved:
+            self.job(u, ["send_media", saved[0], saved[1]], c, delay=1)
+
+    def check_metadata(self, original):
+        if (
+            original.get("forward_origin")
+            or original.get("paid_media")
+            or original.get("has_media_spoiler")
+        ):
+            return "Проверка пропущена."
+        flags = {
+            "has_protected_content": "защита содержимого",
+            "ttl_seconds": "таймер",
+            "is_view_once": "один просмотр",
+            "view_once": "один просмотр",
+            "self_destruct_time": "самоуничтожение",
+            "is_secret": "секретное вложение",
+        }
+        objects_ = objects(original)
+        reasons = list(
+            dict.fromkeys(
+                label for key, label in flags.items() if any(obj.get(key) for obj in objects_)
+            )
+        )
+        if reasons:
+            return (
+                "Признаки в ответе Telegram — "
+                + ", ".join(reasons)
+                + ". Копия будет сохранена при получении."
+            )
+        media = attachment(original)
+        if not media:
+            return "Бот не распознал формат вложения. Запрос не отправлен."
+        try:
+            info = self.send("getFile", file_id=media[1])
+        except APIError as exc:
+            if exc.args[0] == 429:
+                return "Лимит Telegram. Повторите позже."
+            if exc.args[0] in (400, 403):
+                return "Telegram отклонил запрос метаданных."
+            return "Ошибка Telegram. Повторите позже."
+        except (httpx.HTTPError, ValueError):
+            return "Не удалось получить ответ Telegram."
+        if not isinstance(info, dict):
+            return "Не удалось проверить метаданные."
+        if info.get("file_path"):
+            return "Telegram вернул путь к файлу. Скачивание не проверялось."
+        return "Telegram вернул метаданные без пути к файлу."
+
+    def reply_probe(self, u, c, x):
+        until, left = self.reply_tests.get((u, c), (0, 0))
+        if not left or until < now() or not self.permanent(u) or x.get("sender_business_bot"):
+            return False
+        p = x.get("chat", {}).get("id")
+        author = x.get("from", {}).get("id")
+        text = (x.get("text") or "").strip().casefold()
+        peer = self.test_peers.get((u, c))
+        if (
+            p
+            and author == p
+            and text == "тест медиа"
+            and not x.get("forward_origin")
+            and not peer
+            and x.get("date", 0) >= until - 300
+        ):
+            self.test_peers[(u, c)] = (p, x["date"], x["message_id"])
+            self.job(
+                u,
+                [
+                    "reply_result",
+                    "Тестовый чат подключён. Пришлите новые фото со второго аккаунта.",
+                ],
+                c,
+            )
+            return True
+        if (
+            peer
+            and peer[0] == p
+            and author == p
+            and any(k in x for k in ("photo", "video", "video_note", "voice"))
+        ):
+            return True
+        if author != u or text != "тест":
+            return False
+        original = x.get("reply_to_message") or {}
+        labels = {
+            "photo": "Фото",
+            "video": "Видео",
+            "voice": "Голосовое",
+            "video_note": "Кружок",
+            "document": "Документ",
+            "animation": "Анимация",
+        }
+        kind = next((key for key in labels if original.get(key)), None)
+        item = original.get(kind)
+        parts = item if isinstance(item, list) else [item]
+        has_id = any(isinstance(part, dict) and bool(part.get("file_id")) for part in parts)
+        if not original:
+            result = "Telegram не передал исходное сообщение (reply_to_message)."
+        elif not kind:
+            result = "Исходное сообщение есть. Полей медиа нет."
+        elif not has_id:
+            result = labels[kind] + " · поле file_id отсутствует."
+        elif not peer or peer[0] != p:
+            result = (
+                labels[kind]
+                + " · поле file_id есть. Сначала отправьте «тест медиа» со второго аккаунта."
+            )
+        elif (
+            original.get("from", {}).get("id") != p
+            or original.get("chat", {}).get("id") != p
+            or original.get("date", 0) < peer[1]
+            or original.get("message_id", 0) <= peer[2]
+        ):
+            result = "Нужно новое вложение из тестового чата."
+        else:
+            result = labels[kind] + " · file_id есть.\n" + self.check_metadata(original)
+        self.reply_tests[(u, c)] = (until, left - 1)
+        if left == 1:
+            self.test_peers.pop((u, c), None)
+        self.job(u, ["reply_result", result], c)
+        return True
+
+    def business(self, k, x, upd):
+        if "message_auto_delete_timer_changed" in x:
+            return
+        c = x["business_connection_id"]
+        chat = x["chat"]
+        p = chat["id"]
+        u = self.val("select u from links where c=%s and active", c)
+        if not u or chat["type"] != "private" or p == u:
+            return
+        self.lock(u)
+        a = self.agreed(u)
+        user = self.user(u)
+        if not a or not user["trial"] or user["blocked"] or c != self.link(u):
+            return
+        self.q("select pg_advisory_xact_lock(%s)", p)
+        pref = self.val("select mode from archive_preferences where p=%s", p)
+        if pref == "deny":
+            return
+        since = self.val("select stamp from links where c=%s and u=%s and active", c, u)
+        if since is None:
+            return
+        if pref == "legacy":
+            previous = self.val(
+                "select since from dialogs where u=%s and p=%s and policy='1'", u, p
+            )
+            if not previous:
+                return
+            since = max(since, previous)
+        if k == "new" and self.reply_probe(u, c, x):
+            return
+        active = self.permanent(u) or now() < self.end(u)
+        delete = k == "del"
+        events = []
+        missing = 0
+        for m in x["message_ids"] if delete else [x["message_id"]]:
+            msg = self.one("select * from msgs where u=%s and c=%s and p=%s and m=%s", u, c, p, m)
+            media = None
+            if delete:
+                if not msg or msg["expiry"] <= now():
+                    if self.val(
+                        "insert into pending_deletes values(%s,%s,%s,%s,%s,%s) on conflict do nothing returning m",
+                        u,
+                        c,
+                        p,
+                        m,
+                        now(),
+                        upd,
+                    ):
+                        missing += 1
+                    continue
+                body = None
+                ts = None
+            else:
+                if k == "new" and x.get("from", {}).get("id") == u:
+                    self.rescue(u, c, x.get("reply_to_message"), a)
+                has_media = any(key in x for key in MEDIA)
+                mark = timer(x)
+                # Protected content is the only view-once signal Telegram exposes,
+                # so such media is kept when the owner opted in. Protected text is
+                # still skipped, exactly as before.
+                if any(x.get(i) for i in SKIP_FLAGS) or (
+                    x.get("has_protected_content") and not (has_media and a["protected"] != "off")
+                ):
+                    return
+                if has_media:
+                    if mark and a["protected"] == "off":
+                        return
+                    media = attachment(x)
+                    if (
+                        not media
+                        or not a["media_since"]
+                        or x["date"] < a["media_since"]
+                        or not active
+                    ):
+                        return
+                    if mark or a["protected"] == "all":
+                        try:
+                            if any(
+                                (obj.get("file_size") or 0) > MAX_MEDIA_BYTES for obj in objects(x)
+                            ):
+                                raise MediaTooLarge
+                            media = self.capture(x, media, u)
+                        except MediaTooLarge:
+                            self.job(u, ["too_large"], c)
+                            return
+                elif not x.get("text") or x.get("caption") or x.get("media_group_id"):
+                    return
+                author = x.get("from", {}).get("id")
+                if author not in (u, p) or x["date"] < max(since, a["since"]):
+                    return
+                if not active and not a["extra"]:
+                    if k == "edit" and author == p:
+                        missing += 1
+                    continue
+                expiry = x["date"] + (30 if active else 7) * D
+                if (msg.get("expiry") or expiry) <= now():
+                    return
+                if not msg:
+                    who = " ".join(
+                        filter(
+                            None,
+                            [
+                                chat.get("first_name"),
+                                chat.get("last_name"),
+                                "@" + chat["username"] if chat.get("username") else None,
+                            ],
+                        )
+                    ) or str(p)
+                    msg = self.one(
+                        "insert into msgs(u,c,p,m,t,expiry,author,who) values(%s,%s,%s,%s,%s,%s,%s,%s) returning *",
+                        u,
+                        c,
+                        p,
+                        m,
+                        x["date"],
+                        expiry,
+                        author,
+                        enc(who),
+                    )
+                body = enc(x.get("caption") or "") if has_media else enc(x["text"])
+                ts = x.get("edit_date", x["date"])
+            saved = bool(media) and len(media) > 2 and bool(media[2])
+            blob = enc([media[0], media[1], saved]) if media else None
+            e = self.val(
+                "insert into events(msg,k,ts,received,body,upd,media,saved) "
+                "values(%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing returning id",
+                msg["id"],
+                k,
+                ts,
+                now(),
+                body,
+                upd,
+                blob,
+                saved,
+            )
+            if e and k == "new":
+                self.drive_enqueue(msg, ts, body, blob, e)
+                self.keyword_scan(msg, body)
+            if not delete:
+                late = self.one(
+                    "delete from pending_deletes where u=%s and c=%s and p=%s and m=%s returning *",
+                    u,
+                    c,
+                    p,
+                    m,
+                )
+                if late:
+                    late_id = self.val(
+                        "insert into events(msg,k,received,upd) values(%s,'del',%s,%s) on conflict do nothing returning id",
+                        msg["id"],
+                        late["received"],
+                        late["upd"],
+                    )
+                    if late_id and media and msg["author"] == p:
+                        self.job(u, ["deliver_media", late_id], c, delay=2)
+            if e and k != "new" and msg["author"] == p:
+                events.append(e)
+                if (
+                    delete
+                    and active
+                    and self.val(
+                        "select 1 from events where msg=%s and media is not null", msg["id"]
+                    )
+                ):
+                    self.job(u, ["deliver_media", e], c, delay=3)
+            if e and k == "new" and author == u and a["protected"] != "off":
+                # The owner answered without opening the view-once copy: bring it in.
+                self.pending_media(u, c, p, x["date"])
+        if events or missing:
+            group = "notice:" + str(p) + ":" + k
+            last = self.one(
+                "select * from jobs where u=%s and c=%s and batch is null and due>%s order by id desc limit 1 for update skip locked",
+                u,
+                c,
+                now(),
+            )
+            action = dec(last["action"]) if last else []
+            if action and action[0] == "notify" and action[-1] == group and len(action[1]) < 100:
+                self.q(
+                    "update jobs set action=%s where id=%s",
+                    enc(["notify", action[1] + events, action[2] + missing, k, group]),
+                    last["id"],
+                )
+            else:
+                self.job(u, ["notify", events, missing, k, group], c, delay=2)
+
+    def has_subscription(self, u):
+        return bool(
+            self.val(
+                """select 1 from orders o join checkout_links l on l.oid=o.id
+            where o.u=%s and l.recurring and ((o.status='checked' and o.expires>%s)
+            or exists(select from renewals r join payments pay on pay.charge=r.charge where pay.refund is null and r.original=o.id and r.until_t>%s)) limit 1""",
+                u,
+                now(),
+                now(),
+            )
+        )
+
+    def payment(self, u, x, refund=False):
+        self.lock(u)
+        o = self.one(
+            "select * from orders where id=%s and u=%s for update", x["invoice_payload"], u
+        )
+        if not o or x["currency"] != "XTR" or x["total_amount"] != o["stars"]:
+            return False
+        info = self.one("select * from checkout_links where oid=%s for update", o["id"])
+        charge = x.get("telegram_payment_charge_id")
+        if charge and not refund:
+            self.q("select pg_advisory_xact_lock(25,hashtext(%s))", charge)
+            if self.val("select 1 from payments where charge=%s", charge):
+                return False
+        if info.get("recurring"):
+            if refund:
+                receipt = self.val(
+                    "select receipt from renewals where original=%s and charge=%s", o["id"], charge
+                )
+                if not receipt:
+                    return False
+                o["id"] = receipt
+            elif charge:
+                until = x.get("until_t")
+                if (
+                    x.get("recurring") is not True
+                    or type(until) is not int
+                    or until <= 0
+                    or o["status"] not in ("paid", "checked")
+                ):
+                    return False
+                if self.val(
+                    "select 1 from renewals where charge=%s or (original=%s and until_t=%s)",
+                    charge,
+                    o["id"],
+                    until,
+                ):
+                    return False
+                receipt = "cycle_" + token()
+                self.q(
+                    "insert into orders(id,u,days,stars,title,expires,status) values(%s,%s,30,%s,%s,%s,'checked')",
+                    receipt,
+                    u,
+                    o["stars"],
+                    o["title"],
+                    until,
+                )
+                self.q("insert into renewals values(%s,%s,%s,%s)", charge, o["id"], receipt, until)
+                self.q("update orders set status='paid' where id=%s", o["id"])
+                o["id"] = receipt
+                o["status"] = "checked"
+            elif self.has_subscription(u):
+                return False
+        elif x.get("recurring", False) is not False or x.get("until_t") is not None:
+            return False
+        if refund:
+            if not self.val(
+                "update payments set refund=%s where charge=%s and oid=%s and refund is null returning u",
+                now(),
+                charge,
+                o["id"],
+            ):
+                return False
+            self.q(
+                "update grants set revoked=%s where id=%s or id in(select 'ref'||invitee from rewards where charge=%s)",
+                now(),
+                "pay" + charge,
+                charge,
+            )
+            self.q("update orders set status='refund' where id=%s", o["id"])
+            self.job(u, ["premium"])
+            return True
+        if not charge:
+            if o["target"] and not self.val(
+                "select 1 from msgs join events on events.msg=msgs.id where u=%s and events.id=%s and expiry>%s",
+                u,
+                int(o["target"]),
+                now(),
+            ):
+                return False
+            if o["status"] != "open" or o["expires"] <= now() or self.user(u)["blocked"]:
+                return False
+            if info:
+                plan = self.one(
+                    "select days,stars from plans where id=%s and active for share", info["plan"]
+                )
+                if not plan or plan["days"] != o["days"]:
+                    return False
+                pct = (
+                    self.val("select percent from discounts where code=%s", info["coupon"])
+                    if info["coupon"]
+                    else 0
+                )
+                if max(1, (plan["stars"] * (100 - pct) + 50) // 100) != o["stars"]:
+                    return False
+            if info.get("coupon"):
+                if not self.val(
+                    "update discounts set remaining=remaining-1 where code=%s and remaining>0 and expires>%s returning code",
+                    info["coupon"],
+                    now(),
+                ):
+                    return False
+                if not self.val(
+                    "update checkout_links set recipient=%s where oid=%s and not exists(select 1 from checkout_links where recipient=%s and coupon=%s) returning oid",
+                    u,
+                    o["id"],
+                    u,
+                    info["coupon"],
+                ):
+                    self.q(
+                        "update discounts set remaining=remaining+1 where code=%s", info["coupon"]
+                    )
+                    return False
+            self.q("update orders set status='checked' where id=%s", o["id"])
+            return True
+        if o["status"] != "checked":
+            return False
+        if not self.val(
+            "insert into payments values(%s,%s,%s,%s,%s,null) on conflict do nothing returning charge",
+            charge,
+            o["id"],
+            u,
+            o["stars"],
+            now(),
+        ):
+            return False
+        self.q("update orders set status='paid' where id=%s", o["id"])
+        early = review_key("refund", u, x)
+        if self.val("select 1 from prime_review where digest=%s for update", early):
+            self.q("update payments set refund=%s where charge=%s", now(), charge)
+            self.q("update orders set status='refund' where id=%s", o["id"])
+            self.q("delete from prime_review where digest=%s", early)
+            return True
+        if self.val(
+            "select 1 from prime_review where refund_key=%s limit 1", refund_key("refund", x)
+        ):
+            raise ValueError("unresolved refund conflict")
+        if not info.get("gift") and not self.grant(u, "pay" + charge, o["days"]):
+            raise ValueError("grant collision")
+        if self.val("select count(*) from payments where u=%s and refund is null", u) == 1:
+            self.reward(u, "pay", charge)
+        self.job(u, ["claim", info["claim"]] if info.get("gift") else ["paid", o["target"]])
+        return True
+
+    def opt_out(self, u):
+        self.q("delete from html_consent where u=%s", u)
+        self.q("select pg_advisory_xact_lock(%s)", u)
+        self.q(
+            "insert into archive_preferences values(%s,'deny') on conflict(p) do update set mode='deny'",
+            u,
+        )
+        for table in ("dialogs", "msgs", "pending_deletes"):
+            self.q("delete from " + table + " where p=%s", u)
+
+    def erase(self, u):
+        self.lock(u)
+        self.drop_media(u)
+        for table in (
+            "weekly",
+            "handles",
+            "starts",
+            "pending_deletes",
+            "jobs",
+            "buttons",
+            "msgs",
+            "consent",
+            "dialogs",
+            "links",
+            "tickets",
+            "warnings",
+        ):
+            self.q("delete from " + table + " where u=%s", u)
+        self.q("update orders set status='cancelled' where u=%s and status='open'", u)
+        self.opt_out(u)
+        self.q(
+            "update users set state=null,ads=false,src=null,sponsor=null,code=%s where u=%s",
+            token(),
+            u,
+        )
+        self.q("update users set sponsor=null where sponsor=%s", u)
+
+
+# Local Stars bridge. Kernel credentials authenticate both ends.
+class PeerError(RuntimeError):
+    """The peer account is missing or the service identity cannot be read."""
+
+
+@lru_cache(maxsize=8)
+def _uid(name):
+    import pwd
+
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError as exc:
+        raise PeerError(f"system user {name!r} not found") from exc
+
+
+def peer_user(sock, name):
+    import socket
+    import struct
+
+    uid = _uid(name)
+    return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == uid
+
+
+def wallet_call(method, **params):
+    import socket
+
+    if method != "createInvoiceLink":
+        raise APIError(400, 0)
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(7)
+            s.connect(WALLET_SOCKET)
+            if not wallet_peer(s):
+                raise ValueError
+            s.sendall(json.dumps(params).encode() + b"\n")
+            with s.makefile("rb") as f:
+                return json.loads(f.readline(4096))
+    except (OSError, ValueError, KeyError) as e:
+        raise APIError(503, 5) from e
+
+
+WALLET_MARKER = Path("/etc/toplyte-wallet.enabled")
+WALLET_SOCKET = "\0toplyte.prime.wallet.11"
+
+
+_IDENTITY_TTL = 5.0
+_identity_cache = {"at": 0.0, "value": None}
+
+
+def wallet_identity():
+    # Every invoice and every health tick resolves the service identity.
+    # systemctl can take up to the 0.8 s timeout, so cache the result briefly.
+    at = time.monotonic()
+    if at - _identity_cache["at"] < _IDENTITY_TTL:
+        return _identity_cache["value"]
+    _identity_cache["at"] = at
+    _identity_cache["value"] = _read_wallet_identity()
+    return _identity_cache["value"]
+
+
+def _read_wallet_identity():
+    import subprocess
+
+    try:
+        raw = subprocess.check_output(
+            [
+                "/usr/bin/systemctl",
+                "show",
+                "toplyte-wallet.service",
+                "-p",
+                "MainPID",
+                "-p",
+                "ActiveState",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=0.8,
+            text=True,
+        )
+        props = dict(line.split("=", 1) for line in raw.splitlines())
+        pid = int(props["MainPID"])
+        if props["ActiveState"] != "active" or pid <= 1:
+            return None
+        status = Path(f"/proc/{pid}/status").read_text()
+        uid = int(next(line for line in status.splitlines() if line.startswith("Uid:")).split()[2])
+        return pid, uid
+    except (OSError, ValueError, KeyError, StopIteration, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def wallet_peer(sock):
+    import socket
+    import struct
+
+    if not WALLET_MARKER.exists():
+        return peer_user(sock, "shopbot")
+    pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return (pid, uid) == wallet_identity()
+
+
+def wallet_status():
+    import socket
+
+    external = WALLET_MARKER.exists()
+    if external and not wallet_identity():
+        return "service"
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(0.3)
+            s.connect(WALLET_SOCKET)
+            return "ok" if wallet_peer(s) else "conflict"
+    except PeerError:
+        return "peer"
+    except (OSError, KeyError):
+        return "socket"
+
+
+def wallet_ready():
+    return wallet_status() == "ok"

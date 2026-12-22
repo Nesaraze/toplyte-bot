@@ -1,0 +1,12 @@
+update referral set days=0,cap=0,trigger_name='pay' where id=1;
+create table handles (u bigint primary key, digest text unique not null);
+create table discounts(code text primary key, percent int check(percent between 1 and 90),remaining int check(remaining>=0),expires bigint);
+create table checkout_links(oid text primary key references orders(id),plan int, url bytea, gift boolean not null, coupon text references discounts, claim text unique, recipient bigint);
+create index orders_by_user on orders(u,expires);
+create unique index coupon_once on checkout_links(coupon,recipient) where not gift and recipient is not null;
+create table custom_labels(lang text,original text,replacement text,primary key(lang,original));
+create table alerts(k text primary key,at_time bigint);
+create table demo_cache(lang text primary key, media bytea);
+alter table gold_icons add column animated bool default false;
+create table interface_version(singleton boolean primary key default true check(singleton), version int check(version in (19,20)));
+insert into interface_version(version) values(20);
