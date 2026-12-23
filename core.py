@@ -261,7 +261,12 @@ class Store:
         logged and swallowed here, while the flush pipeline reports its own
         state in the admin panel.
         """
+        from drive_status import archive_fresh
+        from gdrive import GDrive
+
         try:
+            if not GDrive.configured() and archive_fresh(now()):
+                return False
             # A failed SQL statement must not abort the enclosing update.
             with self.con.transaction():
                 return self._enqueue_parts(msg, ts, body, media, event)
