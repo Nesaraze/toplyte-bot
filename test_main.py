@@ -80,3 +80,78 @@ def test_tick_retires_old_reviews(b):
     )
     b.tick()
     assert b.val("select count(*) from prime_review") == 1
+
+
+def test_startup_reads_encrypted_audit_details(b):
+    b.q(
+        "insert into audit values(0,%s,'crashed',%s),(0,%s,'git_rev',%s)",
+        now(),
+        enc("boom"),
+        now() - 1,
+        enc("old"),
+    )
+    main.startup_notices(b, "new")
+    assert not b.val("select 1 from audit where kind='crashed'")
+    assert b.val("select count(*) from alerts where k in ('restart_crash','update_applied')") == 2
+    main.startup_notices(b, "new")
+    assert b.val("select count(*) from audit where kind='git_rev'") == 2
+
+
+def test_expired_trial_not_reissued_for_new_connection_id(b):
+    from test_bot import link
+
+    setup(b)
+    trial, end = b.user(1)["trial"], b.end(1)
+    b.clock[0] = end + D
+    link(b, on=False)
+    b.update(
+        {
+            "update_id": next(b.ids),
+            "business_connection": {
+                "id": "new-connection",
+                "user": {"id": 1},
+                "user_chat_id": 1,
+                "date": now(),
+                "is_enabled": True,
+            },
+        }
+    )
+    assert b.link(1) == "new-connection"
+    assert b.user(1)["trial"] == trial and b.end(1) == end < now()
+
+
+def test_wallet_reads_effective_uid(monkeypatch):
+    import core
+
+    monkeypatch.setattr(
+        "subprocess.check_output", lambda *a, **kw: "MainPID=42\nActiveState=active"
+    )
+    monkeypatch.setattr(core.Path, "read_text", lambda path: "Uid:\t10\t11\t12\t13")
+    assert core._read_wallet_identity() == (42, 11)
+
+
+def test_legacy_admin_buttons_never_call_wallet(b, monkeypatch):
+    b.context(3)
+    calls = []
+    monkeypatch.setattr(b, "pay_send", lambda *a, **kw: calls.append(a))
+    b.manage("ledger")
+    b.manage("form", "refund")
+    assert not calls
+    assert "wallet" in str(b.out[-1])
+
+
+def test_capture_removes_unregistered_file(b, monkeypatch):
+    import pytest
+
+    from core import media_dir
+    from test_bot import fetch
+
+    fetch(b)
+
+    def fail_insert(*args):
+        raise RuntimeError("insert failed")
+
+    monkeypatch.setattr(b, "q", fail_insert)
+    with pytest.raises(RuntimeError, match="insert failed"):
+        b.capture({}, ["photo", "id"], 1)
+    assert not list(media_dir().glob("*.bin"))

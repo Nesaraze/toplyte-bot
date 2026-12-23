@@ -22,7 +22,6 @@ FORMS = {
     "broadcast": ("Рассылка|Broadcast", "ru,en,all / active,expired,all / text"),
     "reply": ("Ответ на тикет|Reply to ticket", "ID / text"),
     "batch": ("Статус рассылки|Broadcast control", "ID / pause,run,cancel"),
-    "refund": ("Возврат Stars|Refund Stars", "ID / telegram_payment_charge_id"),
 }
 
 
@@ -116,7 +115,6 @@ STEPS = {
         "Статус|Status",
     ],
     "batch": ["ID рассылки|Broadcast ID", "Действие|Action"],
-    "refund": ["Telegram ID", "ID платежа Telegram|Telegram charge ID"],
 }
 CHOICES = {
     ("access", 1): [
@@ -369,26 +367,71 @@ class Admin(UI):
         return rows
 
     def gdrive_backfill(self, limit=1000):
-        """Queue historical events that were never exported to Drive."""
-        added = 0
+        added, _ = self._drive_page(0, limit)
+        return added
+
+    def _drive_page(self, cursor, limit):
         rows = self.q(
             "select e.id,e.ts,e.body,e.media,m.u,m.p,m.author,m.who "
             "from events e join msgs m on m.id=e.msg "
-            "where e.k='new' "
-            "and not exists(select 1 from drive_outbox o where o.event=e.id) "
-            "order by e.id limit %s",
+            "where e.k='new' and e.id>%s and ("
+            "not exists(select 1 from drive_outbox o where o.event=e.id) or "
+            "(e.media is not null and not exists(select 1 from drive_outbox o "
+            "where o.event=e.id and o.kind='media'))) order by e.id limit %s",
+            cursor,
             limit,
         ).fetchall()
-        for row in rows:
-            self.drive_enqueue(row, row["ts"], row["body"], row["media"], row["id"])
-            added += 1
-        return added
+        added = sum(self.drive_enqueue(r, r["ts"], r["body"], r["media"], r["id"]) for r in rows)
+        return added, rows[-1]["id"] if len(rows) == limit else None
+
+    def drive_request(self, request):
+        """Run committed admin requests on the backup worker, one page at a time."""
+        u, action = request["u"], request["action"]
+        if not self.permanent(u):
+            self.q("delete from drive_requests where u=%s", u)
+            return
+        if action == "backfill":
+            with self.con.transaction():
+                added, cursor = self._drive_page(request["cursor_id"], 1000)
+                total = request["added"] + added
+                if cursor:
+                    self.q(
+                        "update drive_requests set cursor_id=%s,added=%s where u=%s and action=%s",
+                        cursor,
+                        total,
+                        u,
+                        action,
+                    )
+                    return
+                text = f"В очередь добавлено событий: {total}|Queued events: {total}"
+        elif action == "test":
+            try:
+                self.drive_client.upload(
+                    "Toplyte — test.txt", f"ok {date(now())}\n".encode(), "text/plain"
+                )
+                text = "Загрузка работает ✓|Upload works ✓"
+            except Exception as exc:
+                text = f"Ошибка загрузки: {type(exc).__name__}|Upload failed: {type(exc).__name__}"
+        else:
+            text = self.drive_result(self.gdrive_flush(force=True))
+        with self.con.transaction():
+            self.job(u, ["alert", text])
+            self.q("delete from drive_requests where u=%s and action=%s", u, action)
+
+    @staticmethod
+    def drive_result(stats):
+        if stats is None:
+            return "Выгрузка недоступна|Flush unavailable"
+        return (
+            "Выгружено: файлов переписки — {line}, медиа — {media}, потеряно — {lost}"
+            "|Flushed: {line} chat files, {media} media, {lost} lost"
+        ).format(**stats)
 
     def keywords(self):
         """Panel listing the words tracked in the owner's chats."""
         if not self.admin:
             return self.show("home")
-        rows = self.q("select id, word from keywords where u=%s order by word", self.u)
+        rows = self.q("select id, word from keywords where u=%s order by word", self.u).fetchall()
         keys = [("✕ " + r["word"], ["kw_del", r["id"]]) for r in rows]
         keys.append(("➕ Добавить слово|Add a word", ["kw_add"]))
         listing = ", ".join(r["word"] for r in rows) if rows else "—"
@@ -487,42 +530,34 @@ class Admin(UI):
         if not self.admin:
             return self.show("home")
         gd = GDrive()
-        if action == "test":
-            try:
-                gd.upload("Toplyte — test.txt", f"ok {date(now())}\n".encode(), "text/plain")
-                return self.say(
-                    "Загрузка работает ✓|Upload works ✓",
-                    [("← Google Диск", ["gdrive"])],
-                    heading=True,
-                )
-            except Exception as exc:
-                return self.say(
-                    f"Ошибка загрузки: {str(exc)[:180]}|Upload failed: {str(exc)[:180]}",
-                    [("← Google Диск", ["gdrive"])],
-                    heading=True,
-                )
-        if action == "flush":
-            stats = self.gdrive_flush(force=True) or {"line": 0, "media": 0, "lost": 0}
-            text = self.tr(
-                "Выгружено: файлов переписи — {line}, медиа — {media}, потеряно — {lost}"
-                "|Flushed: {line} chat files, {media} media, {lost} lost"
-            ).format(**stats)
-            return self.say(text, [("← Google Диск", ["gdrive"])], heading=True)
-        if action == "backfill":
-            added = self.gdrive_backfill()
+        if action and not gd.enabled:
+            return self.say("Google Диск не настроен|Google Drive is not configured")
+        if action == "flush" and not self.drive_worker_enabled:
+            # Standalone callers without a running worker use the synchronous API.
             return self.say(
-                self.tr(f"В очередь добавлено событий: {added}|Queued events: {added}"),
+                self.tr(self.drive_result(self.gdrive_flush(force=True))),
                 [("← Google Диск", ["gdrive"])],
                 heading=True,
             )
-        pending_lines = self.val(
-            "select count(*) from drive_outbox where kind='line' and status='pending'"
+        if action in ("test", "backfill", "flush"):
+            self.q(
+                "insert into drive_requests(u,action) values(%s,%s) on conflict do nothing",
+                self.u,
+                action,
+            )
+            return self.say(
+                "Запрос в очереди. Результат придёт сообщением.|Queued. Results will arrive by message.",
+                [("← Google Диск", ["gdrive"])],
+                heading=True,
+            )
+        counts = self.one(
+            "select count(*) filter(where status='pending' and kind='line') lines, "
+            "count(*) filter(where status='pending' and kind='media') media, "
+            "count(*) filter(where status='done') done, "
+            "count(*) filter(where status='lost') lost from drive_outbox"
         )
-        pending_media = self.val(
-            "select count(*) from drive_outbox where kind='media' and status='pending'"
-        )
-        done = self.val("select count(*) from drive_outbox where status='done'")
-        lost = self.val("select count(*) from drive_outbox where status='lost'")
+        pending_lines, pending_media = counts["lines"], counts["media"]
+        done, lost = counts["done"], counts["lost"]
         if gd.enabled:
             status = self.tr(
                 f"Папка: {gd.folder}\nОчередь: {pending_lines} строк, {pending_media} медиа"
@@ -540,8 +575,8 @@ class Admin(UI):
         return self.say(
             self.tr(
                 "Google Диск — резервная копия переписки без шифрования: тексты,"
-                " медиа, голосовые и кружки. Файлы видит только ваш"
-                " Google-аккаунт.\n\n"
+                " медиа, голосовые и кружки. Файлы видят все, у кого есть доступ к папке.\n\n"
+                "|Google Drive — unencrypted backup. Anyone with folder access can read it.\n\n"
             )
             + status,
             [
@@ -886,18 +921,17 @@ class Admin(UI):
     def manage(self, mode="", *a):
         if not self.admin:
             return
-        from core import wallet_call
+        if mode == "ledger" or (a and a[0] == "refund"):
+            return self.say("Управление платежами в кошельке|Manage payments in wallet")
 
         if (
             not mode
-            or mode in ("plan_show", "plan_apply", "plan_preview", "ledger")
-            or (a and a[0] in ("sales", "toggle", "refund"))
+            or mode in ("plan_show", "plan_apply", "plan_preview")
+            or (a and a[0] in ("sales", "toggle"))
         ):
             self.refresh_wallet()
 
-        if self.pay_send is wallet_call and (mode == "ledger" or (a and a[0] == "refund")):
-            return self.say("Управление платежами в кошельке|Manage payments in wallet")
-        if self.pay_send is None and (mode == "ledger" or (a and a[0] in ("toggle", "refund"))):
+        if self.pay_send is None and a and a[0] == "toggle":
             return self.say(
                 "Продажи отключены до интеграции с @maxiroabot|Sales disabled pending @maxiroabot integration"
             )
@@ -906,7 +940,7 @@ class Admin(UI):
             "people": ("👥 Пользователи|👥 Users", "card access referral promo"),
             "sales": (
                 "⭐ Тарифы|⭐ Plans",
-                "plan toggle" + ("" if self.pay_send is wallet_call else " refund"),
+                "plan toggle",
             ),
             "ads": ("📣 Рассылки|📣 Campaigns", "campaign broadcast batch"),
             "support": ("💬 Поддержка|💬 Support", "reply"),
@@ -1556,11 +1590,6 @@ class Admin(UI):
                     for plan in plans
                 ]
                 keys.append(("Добавить тариф|Add plan", ["admin", "form", "plan"]))
-                if self.pay_send and self.pay_send is not wallet_call:
-                    keys += [
-                        (FORMS["refund"][0], ["admin", "form", "refund"]),
-                        ("Операции Stars|Stars ledger", ["admin", "ledger"]),
-                    ]
                 return self.say(title, keys, raw=True, heading=True)
             if key == "people":
                 keys[0] = ("🔎 Найти|🔎 Search", ["admin", "form", "card"])
@@ -1611,27 +1640,6 @@ class Admin(UI):
                 ],
                 raw=True,
                 heading=True,
-            )
-        if mode == "ledger":
-            rows = self.pay_send("getStarTransactions", limit=30)["transactions"]
-            return self.say(
-                "\n".join(
-                    x["id"]
-                    + " "
-                    + str(x["amount"])
-                    + (
-                        " ✓"
-                        if self.val(
-                            "select 1 from payments where charge=%s and stars=%s",
-                            x["id"],
-                            abs(x["amount"]),
-                        )
-                        else " ?"
-                    )
-                    for x in rows
-                )
-                or "—",
-                raw=True,
             )
         if mode in ("tickets", "ticket", "answer_ticket"):
             return self.staff_view(mode, *a)
@@ -1786,27 +1794,6 @@ class Admin(UI):
             if not u:
                 raise ValueError
             self.job(u, ["answer", body])
-        elif k == "refund":
-            u, ch = fields
-            u = int(u)
-            p = self.one(
-                "select * from payments where u=%s and charge=%s and refund is null for update",
-                u,
-                ch,
-            )
-            if not p:
-                raise ValueError
-            if self.pay_send("refundStarPayment", user_id=u, telegram_payment_charge_id=ch):
-                self.payment(
-                    u,
-                    dict(
-                        invoice_payload=p["oid"],
-                        currency="XTR",
-                        total_amount=p["stars"],
-                        telegram_payment_charge_id=ch,
-                    ),
-                    True,
-                )
         elif k == "campaign":
             c, ru, en, t, h, v = fields
             self.q(

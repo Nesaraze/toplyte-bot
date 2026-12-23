@@ -581,7 +581,7 @@ class Archive(Store):
                     sep = b",\n"
                 else:
                     label = self.tr("Ты|You" if sender == "owner" else "Собеседник|Contact")
-                    record = f"{stamp} · {label}\n{text}".encode("utf-8")
+                    record = f"{stamp} · {label}\n{text}".encode()
                     sep = b"\n\n"
                 prefix, suffix = framing(False)
                 if data and len(prefix) + len(data) + len(sep) + len(record) + len(suffix) > limit:

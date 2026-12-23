@@ -267,3 +267,20 @@ def test_recurring_refund_first(b):
     assert not b.has_subscription(1)
     assert not b.val("select 1 from grants")
     assert not b.val("select 1 from prime_review")
+
+
+def test_renewal_and_refund_leave_original_order_intact(b):
+    from test_bot import msg
+
+    msg(b, 1, "/premium")
+    oid = b.val("select oid from checkout_links where recurring limit 1")
+    p = dict(currency="XTR", total_amount=169, invoice_payload=oid)
+    assert receive_payment(b, ["check", 1, p])
+    p["telegram_payment_charge_id"] = "cycle-test"
+    assert receive_payment(b, ["paid", 1, dict(p, recurring=True, until_t=now() + 2592000)])
+    receipt = b.val("select receipt from renewals where original=%s", oid)
+    assert receipt and receipt != oid
+    assert receive_payment(b, ["refund", 1, p])
+    assert b.val("select status from orders where id=%s", oid) == "paid"
+    assert b.val("select status from orders where id=%s", receipt) == "refund"
+    assert b.val("select count(*) from payments where refund is not null") == 1
