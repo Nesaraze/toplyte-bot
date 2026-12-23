@@ -525,11 +525,19 @@ class Admin(UI):
 
     def gdrive(self, action=None):
         """Google Drive backup panel: status, test upload, flush, backfill."""
+        from drive_status import installed, report
         from gdrive import GDrive
 
         if not self.admin:
             return self.show("home")
+
         gd = GDrive()
+        if not gd.enabled and installed():
+            return self.say(
+                report(self.tr, now()),
+                [("Обновить статус|Refresh status", ["gdrive"])],
+                heading=True,
+            )
         if action and not gd.enabled:
             return self.say("Google Диск не настроен|Google Drive is not configured")
         if action == "flush" and not self.drive_worker_enabled:
