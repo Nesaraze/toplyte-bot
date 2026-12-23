@@ -143,6 +143,28 @@ def test_migrate_old_release_creates_missing_tables(b):
     assert b.val("select count(*) from drive_outbox") == 1
 
 
+def test_timer_migration_repairs_legacy_schema(b):
+    setup(b)
+    # Simulate a Release 42 database where the old migration names were
+    # recorded, but the timer-media columns were never created.
+    b.q("alter table events drop column media_sent")
+    b.q("alter table events drop column delivered")
+    b.q("alter table events drop column saved")
+    b.q("alter table media_cache drop column owner_id")
+    b.q("delete from migrations where name='022.sql'")
+    migrate(b.con)
+
+    b.out.clear()
+    fetch(b, "photos/once.jpg")
+    event(b, m=1, text=None, photo=[{"file_id": "once"}], has_protected_content=True)
+    assert b.val("select saved from events limit 1")
+    b.clock[0] += 2
+    assert b.work()
+    assert b.out[-1][0] == "sendPhoto"
+    assert b.out[-1][1]["files"]["photo"][0] == "once.jpg"
+    assert b.val("select media_sent from events limit 1")
+
+
 def test_trial(b):
     b.show("demo")
     assert not b.end(1)

@@ -3,4 +3,6 @@ Description=Toplyte spy: pull updates from GitHub and restart if changed
 
 [Service]
 Type=oneshot
-ExecStart=/opt/toplyte-spy/app/deploy/update.sh
+# Both checkout layouts have been used; do not fail before update.sh can
+# resolve its own repository root.
+ExecStart=/bin/sh -c 'if [ -x /opt/toplyte-spy/app/deploy/update.sh ]; then exec /opt/toplyte-spy/app/deploy/update.sh; else exec /opt/toplyte-spy/deploy/update.sh; fi'
