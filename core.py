@@ -854,6 +854,12 @@ class Store:
             if e and k == "new":
                 self.drive_enqueue(msg, ts, body, blob, e)
                 self.keyword_scan(msg, body)
+                if saved:
+                    # Timer media disappears from Telegram on its own, so the
+                    # captured copy is forwarded now instead of waiting for
+                    # the owner to reply or for a delete update.
+                    self.q("update events set delivered=true where id=%s", e)
+                    self.job(u, ["deliver_media", e], c, delay=1)
             if not delete:
                 late = self.one(
                     "delete from pending_deletes where u=%s and c=%s and p=%s and m=%s returning *",

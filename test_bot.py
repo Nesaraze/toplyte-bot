@@ -742,7 +742,14 @@ def test_timer_media_is_saved_without_a_setting(b):
     row = b.one("select * from media_cache")
     assert row["kind"] == "photo" and row["size"] == len(FILE)
     assert dec(b.val("select media from events where id=1")) == ["photo", row["token"], True]
+    # The captured copy is forwarded automatically, without a manual resend.
+    assert b.val("select delivered from events where id=1")
     b.context(1)
+    b.clock[0] += 2
+    assert b.work()
+    assert b.out[-1][0] == "sendPhoto"
+    assert b.out[-1][1]["files"]["photo"][0] == "view_once.jpg"
+    # Manual resend from history still works.
     b.deliver_media(1)
     assert b.out[-1][0] == "sendPhoto"
     assert b.out[-1][1]["files"]["photo"][0] == "view_once.jpg"
@@ -773,12 +780,18 @@ def test_voice_delivery(b):
     for _ in range(8):
         if not b.work():
             break
-    assert [kw for method, kw in b.out if method == "sendVoice"] == [
-        dict(chat_id=1, voice="voice_sample", protect_content=True)
-    ]
+    voices = [kw for method, kw in b.out if method == "sendVoice"]
+    # Timer voices are forwarded automatically from the captured copy;
+    # the ordinary voice follows on deletion via its Telegram reference.
+    assert len(voices) == 3
+    assert sum("files" in kw for kw in voices) == 2
+    assert dict(chat_id=1, voice="voice_sample", protect_content=True) in voices
     assert "Голосовое сообщение" not in str(b.out)
+    saved = [kw for kw in voices if "files" in kw]
+    assert all(kw["files"]["voice"][2] == "audio/ogg" for kw in saved)
+    # Manual resend from history still works after the automatic delivery.
     b.context(1)
-    b.deliver_media(1)
+    b.deliver_media(1, manual=True)
     assert b.out[-1][1]["files"]["voice"][2] == "audio/ogg"
 
 
@@ -803,15 +816,16 @@ def test_media_on_reply(b):
     fetch(b, "photos/once.jpg")
     event(b, m=1, text=None, photo=[{"file_id": "once"}], has_protected_content=True)
     assert b.val("select saved from events where id=1")
-    assert not b.val("select delivered from events where id=1")
-    b.clock[0] += 60
-    owner_msg(b, 2)
+    # Timer media is forwarded automatically, without waiting for a reply.
     assert b.val("select delivered from events where id=1")
     b.clock[0] += 2
     assert b.work()
     assert b.out[-1][0] == "sendPhoto"
     assert "files" in b.out[-1][1]
     # The copy is delivered once; a later reply must not resend it.
+    b.clock[0] += 60
+    owner_msg(b, 2)
+    assert not b.val("select count(*) from jobs")
     b.clock[0] += 60
     owner_msg(b, 3)
     assert not b.val("select count(*) from jobs")
