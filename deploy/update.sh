@@ -2,7 +2,9 @@
 # Pull the latest code and restart the bot when something changed.
 # Runs every 15 minutes from the toplyte-spy-update.timer unit.
 set -e
-cd /opt/toplyte-spy/app
+# The checkout may live in /opt/toplyte-spy/app or directly in
+# /opt/toplyte-spy; resolve it from this script's own location.
+cd "$(dirname "$0")/.."
 git fetch --quiet origin main
 OLD=$(git rev-parse HEAD)
 NEW=$(git rev-parse origin/main)
