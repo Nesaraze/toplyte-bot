@@ -20,7 +20,7 @@ Python 3.12, PostgreSQL. Ключи и рабочие данные исключ�
 | `media_data.py` | встроенные медиа (обложка GOLD, иконки, демо). |
 | `bridge/prime_wallet.py` | адаптер внутри PRIME-бота: создание счетов и доставка платежей через Unix-сокеты. |
 | `bridge/install.py`, `health.py` | только чтение: проверка состояния PRIME/БД. |
-| `deploy/` | `update.sh` + systemd units авто-обновления. |
+| `deploy/` | `minute.py` и `ops.py`: доставка ZIP, контроль и безопасные обновления. |
 | `001.sql`–`024.sql` | схема и миграции. Порядок по имени; применяются при старте, изменять прошлые файлы нельзя. `021.sql`–`022.sql` совместимы со старой схемой Release 42. |
 
 
@@ -81,7 +81,8 @@ rclone, журналам или ключам и не запускает кома
   отдельно, с увеличением задержки до часа. Старая `drive_outbox` не очищается.
 - Отдельный `spy-drive-minute.timer` раз в минуту проверяет готовый пакет.
   При первой установке ждёт нового полного снимка, сверяет опубликованный `LATEST.json`
-  с локальным и проверяет чтением первую загрузку (пробный ZIP без переписки).
+  с локальным. Каждый новый ZIP скачивается обратно и сравнивается побайтно до
+  подтверждения. Первая загрузка — пробный ZIP без переписки.
   Только после проверки включает для A/B расписание в начале каждого часа UTC.
   Предыдущий цикл, уже шедший при установке, может закончиться без привязки.
 - В `Archive-v29/Changes` появляются **незашифрованные** ZIP с именем UTC + SHA-256.
@@ -193,33 +194,22 @@ python -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
 
 ## Установка и обновления
 
-Код обновляется автоматически: systemd-таймер каждые 15 минут делает
-`git fetch` и, если появился новый коммит, — `git reset --hard` и перезапуск
-сервиса. Владелец получает в Telegram сообщение `Код обновлён: abc1234 → def5678`.
+### Базовая установка
 
-### Первичная установка (один раз)
-
-Понадобятся: сервер с PostgreSQL, Termius (или любой SSH), приватный доступ
-к этому репозиторию.
-
-1. **Токен доступа к репозиторию** (один раз): GitHub → Settings → Developer
-   settings → Fine-grained tokens → Only select repositories → этот репозиторий
-   → Repository permissions → Contents: Read → Generate. Скопируйте токен.
-
-2. **Клонирование** (в Termius, токен подставляется в URL):
+Используйте отдельного непривилегированного пользователя `toplytespy`, PostgreSQL,
+Python 3.12 и каталог `/var/lib/toplyte-spy/media` с правом записи для бота.
+Код и виртуальное окружение должны быть доступны боту только для чтения.
+Для публичного репозитория не нужен токен в URL:
 
 ```bash
-mkdir -p /opt/toplyte-spy
-git clone https://<TOKEN>@github.com/Nesaraze/toplyte-bot.git /opt/toplyte-spy/app
-cd /opt/toplyte-spy/app
-python3 -m venv /opt/toplyte-spy/venv
-/opt/toplyte-spy/venv/bin/pip install -r requirements.txt
+git clone https://github.com/Nesaraze/toplyte-bot.git /opt/toplyte-spy
+cd /opt/toplyte-spy
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 ```
 
-3. **Окружение**: создайте `/opt/toplyte-spy/.env` по `.env.example`
-   (переменные выше; для авто-алертов `ALERTS=yes`, для дайджеста `DIGEST=yes`).
-
-4. **systemd-юнит** `/etc/systemd/system/toplyte-spy.service`:
+Создайте `/etc/toplyte-spy/bot.env` по `.env.example` (root, 0600).
+Пример `/etc/systemd/system/toplyte-spy.service`:
 
 ```ini
 [Unit]
@@ -227,32 +217,63 @@ Description=Toplyte spy bot
 After=network.target postgresql.service
 
 [Service]
-WorkingDirectory=/opt/toplyte-spy/app
-EnvironmentFile=/opt/toplyte-spy/.env
-ExecStart=/opt/toplyte-spy/venv/bin/python main.py
+User=toplytespy
+WorkingDirectory=/opt/toplyte-spy
+EnvironmentFile=/etc/toplyte-spy/bot.env
+ExecStart=/opt/toplyte-spy/.venv/bin/python main.py
 Restart=always
-RestartSec=5
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-5. **Авто-обновление**:
+`systemctl daemon-reload && systemctl enable --now toplyte-spy.service`.
+Миграции выполняются при старте. Без дополнительной службы обновляйте вручную:
+проверьте CI, изменения, резервную копию и зависимости, затем `git pull --ff-only origin main`
+и `systemctl restart toplyte-spy.service`.
 
-```bash
-chmod +x /opt/toplyte-spy/app/deploy/update.sh
-cp /opt/toplyte-spy/app/deploy/toplyte-spy-update.* /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable --now toplyte-spy-update.timer
-```
+### Контроль и автообновления (опционально, для настроенного минутного Archive-v29)
 
-6. **Запуск**: `systemctl enable --now toplyte-spy.service`.
-   Миграции применяются при старте автоматически.
+Из проверенного каталога проекта под root: `/usr/bin/python3 -I deploy/minute.py install && /usr/bin/python3 -I deploy/ops.py install`.
+Первый установщик допускает замену предыдущего известного помощника по SHA-256.
+Второй требует защищённый root-каталог Git, совпадающий с WorkingDirectory бота,
+и конфигурацию выше. Он устанавливает отдельную копию в `/usr/local/sbin`, добавляет
+`80-toplyte-health.conf`, перезапускает бота, ждёт свежие poll и worker, отключает
+старый таймер обновлений и включает `toplyte-ops.timer`. Старый `update.sh` теперь
+только вызывает установленную службу, не устанавливайте старый таймер.
 
-### Обновление
-
-`git commit` в этот репозиторий — и через 15 минут сервер сам подхватит код и
-перезапустится. Ничего на сервере делать не нужно; миграции применяются сами.
+- Проверка на сервере: создайте новое событие в подключённом чате, через несколько
+  минут откройте `/gdrive`. Ищите **Пакет · прочитан с Диска ✓**, новое время и
+  опустевшую очередь. «Проба» не подтверждает доставку событий. Через час проверьте
+  новое время полной A/B-копии. При отсутствии изменений новых ZIP не будет.
+- Примерно раз в час помощник сверяет LATEST, считает ZIP и байты в Changes,
+  скачивает последний подтверждённый пакет и проверяет SHA-256. Это не проверка
+  всей истории или пробное восстановление. Квота `rclone about` может быть общей
+  для аккаунта или недоступной (—). Ошибка не обнуляет предыдущие данные.
+- `/admin` → «Система»: статус и время проверки, очередь, диск и перезапуск.
+  С установленным помощником оперативные уведомления включены независимо от
+  `ALERTS`: заполнение 80/90/95%, свободно <1 ГиБ, ≥10 000 ZIP, ошибки и задержки.
+  Одинаковый сигнал — не чаще раза в час. Оповещения зависят от работающего бота.
+- Примерно раз в 5 мин служба проверяет отметки poll/worker. Если они старше
+  5 мин, перезапускает зависший активный или упавший сервис не чаще раза в 30 мин.
+  Остановленный вручную сервис не поднимается. Для упавших таймеров архива — повторный запуск.
+- Примерно раз в 15 мин проверяется публичный `main`. Нужны чистый checkout `main`,
+  fast-forward и успешный push CI для точного SHA. Только корневые Python-файлы,
+  README.md и VERSION допустимы автоматически. Миграции, зависимости, deploy и
+  прочие изменения требуют ручной проверки. Обновление доверяет коду main:
+  защитите ветку и проверяйте совместимость данных до слияния.
+- Перед обновлением `pg_dump -Fc` от `toplytespy` и `pg_restore --list` обязательны.
+  Нужны клиент PostgreSQL, стандартный PostgreSQL URI в DATABASE_URL и ≥1 ГиБ свободно.
+  Три последних локальных дампа — в `/var/lib/toplyte-maintenance` (root, отдельно
+  защищайте ключ DATA_KEY и медиа). Это не замена внешнему бэкапу. Если за 90 с
+  после перезапуска нет новых отметок, выполняется откат **кода** через `reset --keep`
+  при чистом каталоге, SHA блокируется. БД автоматически не перезаписывается.
+- Остановка контроля перед обслуживанием: `systemctl disable --now toplyte-ops.timer`;
+  дождитесь завершения `toplyte-ops.service`, не прерывайте установку. Для полного
+  отключения удалите `/var/lib/spy-drive-status/ops.enabled` и только свой drop-in
+  `/etc/systemd/system/toplyte-spy.service.d/80-toplyte-health.conf`, выполните
+  `systemctl daemon-reload && systemctl restart toplyte-spy.service`. Это не удаляет ZIP.
 
 ## Кошелёк PRIME
 

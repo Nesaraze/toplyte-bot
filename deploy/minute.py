@@ -179,14 +179,22 @@ def upload():
         rclone(
             "copyto", str(local), remote, "--immutable", "--checksum", "--drive-chunk-size", "16M"
         )
-    # rclone checks transfers. Before switching the schedule also read back the
-    # first upload, including on recovery from an interrupted first run.
-    if not (ROOT / "hourly").exists():
-        if rclone("cat", remote) != data:
-            raise ValueError("Probe read-back failed")
+    # Never acknowledge a transfer until Drive returns the original bytes.
+    if rclone("cat", remote, "--count", str(len(data) + 1)) != data:
+        raise ValueError("ZIP read-back failed")
+    probe = not (ROOT / "hourly").exists()
+    if probe:
         hourly()
-    write(ack, json.dumps(dict(sha=sha, at=int(time.time()))).encode())
+    write(
+        ack,
+        json.dumps(
+            dict(sha=sha, at=int(time.time()), verified=True, probe=probe, size=len(data))
+        ).encode(),
+    )
     (ROOT / "minute.error").unlink(missing_ok=True)
+
+
+PREVIOUS = "f213edb2e27279499250be6a4e61f7188ebffee36d232410aba243093b78ea43"
 
 
 def setup(rollback=False):
@@ -231,7 +239,12 @@ def setup(rollback=False):
     )
     files = {UNITS / TIMER: SCHEDULE, UNITS / SERVICE: WORKER, HELPER: Path(__file__).read_bytes()}
     for path, data in files.items():
-        if path.exists() and checked(path) != data:
+        if not path.exists():
+            continue
+        existing = checked(path)
+        if existing != data and not (
+            path == HELPER and hashlib.sha256(existing).hexdigest() == PREVIOUS
+        ):
             raise ValueError(f"Refusing to overwrite {path}")
     spool = ROOT / "outgoing"
     if not spool.exists():
