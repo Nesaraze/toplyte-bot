@@ -67,7 +67,7 @@ def service_state():
     return "idle" if props.get("ActiveState") == "inactive" else "unknown"
 
 
-def report(tr, now):
+def report(tr, now, minute=""):
     title = "Google Drive · rclone"
     state = tr(
         {
@@ -77,14 +77,28 @@ def report(tr, now):
             "unknown": "Состояние службы недоступно|Service state unavailable",
         }[service_state()]
     )
-    lines = [title, state]
+    hourly = (STATUS.parent / "hourly").is_file()
+    lines = [title]
+    if minute:
+        lines.extend(
+            [
+                minute,
+                "",
+                tr("Полная копия · раз в час|Full backup · hourly")
+                if hourly
+                else tr("Полная копия · прежний график|Full backup · previous schedule"),
+            ]
+        )
+    lines.append(state)
     data = snapshot()
     if data is None:
         return "\n".join(
             lines + [tr("Ожидаем подтверждение архива|Waiting for a verified snapshot")]
         )
     stamp = datetime.fromtimestamp(data["at"], UTC)
-    if now - data["at"] > 30 * 60:
+    if hourly and now - data["at"] > 90 * 60:
+        lines.append(tr("⚠️ Нет полной копии более 90 минут|⚠️ No full snapshot for over 90 minutes"))
+    elif not hourly and now - data["at"] > 30 * 60:
         lines.append(tr("⚠️ Нет подтверждения более 30 минут|⚠️ No confirmation for over 30 minutes"))
     lines.extend(
         [

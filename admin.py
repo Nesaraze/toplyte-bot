@@ -472,21 +472,27 @@ class Admin(UI):
                     pass
         msgs = int(self.val("select count(*) from msgs") or 0)
         oldest = self.val("select min(t) from msgs")
-        pending = int(
-            self.val("select count(*) from drive_outbox where status='pending'") or 0
-        )
-        done = int(self.val("select count(*) from drive_outbox where status='done'") or 0)
+        import drive_delta
+        from drive_status import installed
+        from gdrive import GDrive
+
+        if drive_delta.enabled():
+            drive = drive_delta.summary(self)
+        elif installed() and not GDrive.configured():
+            drive = "Google Drive · rclone · /gdrive"
+        else:
+            pending = self.val("select count(*) from drive_outbox where status='pending'")
+            done = self.val("select count(*) from drive_outbox where status='done'")
+            drive = f"{self.tr('Очередь Drive|Drive queue')}: {pending} · {self.tr('выгружено|uploaded')} {done}"
         oldest_txt = (
-            datetime.fromtimestamp(int(oldest), UTC).strftime("%Y-%m-%d %H:%M")
-            if oldest
-            else "—"
+            datetime.fromtimestamp(int(oldest), UTC).strftime("%Y-%m-%d %H:%M") if oldest else "—"
         )
         return self.say(
             self.tr("🗄 Хранилище|🗄 Storage")
             + f"\n\n{self.tr('Таблицы БД|Database tables')}: {mb(tables)}"
             f"\n{self.tr('Медиафайлы|Media files')}: {mb(media)}"
             f"\n{self.tr('Сообщений|Messages')}: {msgs} · {self.tr('самое старое|oldest')} {oldest_txt}"
-            f"\n{self.tr('Очередь Drive|Drive queue')}: {pending} · {self.tr('выгружено|uploaded')} {done}",
+            f"\n{drive}",
             [("←", ["admin"])],
             root=True,
         )
@@ -525,6 +531,7 @@ class Admin(UI):
 
     def gdrive(self, action=None):
         """Google Drive backup panel: status, test upload, flush, backfill."""
+        import drive_delta
         from drive_status import installed, report
         from gdrive import GDrive
 
@@ -532,9 +539,9 @@ class Admin(UI):
             return self.show("home")
 
         gd = GDrive()
-        if not gd.enabled and installed():
+        if drive_delta.enabled() or (not gd.enabled and installed()):
             return self.say(
-                report(self.tr, now()),
+                report(self.tr, now(), drive_delta.summary(self) if drive_delta.enabled() else ""),
                 [("Обновить статус|Refresh status", ["gdrive"])],
                 heading=True,
             )

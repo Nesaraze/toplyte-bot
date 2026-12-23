@@ -208,6 +208,27 @@ class APIError(Exception):
 client = httpx.Client(timeout=35)
 
 
+def media_bytes(send, row, original):
+    import mimetypes
+
+    if row["saved"]:
+        raw = unseal((media_dir() / (row["ref"] + ".bin")).read_bytes())
+    else:
+        info = send("getFile", file_id=row["ref"])
+        if not isinstance(info, dict) or (info.get("file_size") or 0) > MAX_MEDIA_BYTES:
+            raise ValueError("unavailable or too large")
+        path = info["file_path"]
+        response = client.get(file_url(path), timeout=120)
+        response.raise_for_status()
+        raw = response.content
+        original = path.rsplit("/", 1)[-1]
+    if not raw or len(raw) > MAX_MEDIA_BYTES:
+        raise ValueError("empty or oversized download")
+    mime = mimetypes.guess_type(original or "file")[0] or "application/octet-stream"
+    ext = mimetypes.guess_extension(mime) or ".bin"
+    return raw, mime, ext
+
+
 def api(method, files=None, **args):
     url = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/" + method
     r = (
@@ -261,11 +282,12 @@ class Store:
         logged and swallowed here, while the flush pipeline reports its own
         state in the admin panel.
         """
+        from drive_delta import enabled
         from drive_status import archive_fresh
         from gdrive import GDrive
 
         try:
-            if not GDrive.configured() and archive_fresh(now()):
+            if enabled() or (not GDrive.configured() and archive_fresh(now())):
                 return False
             # A failed SQL statement must not abort the enclosing update.
             with self.con.transaction():
@@ -888,6 +910,9 @@ class Store:
                 blob,
                 saved,
             )
+            from drive_delta import enqueue
+
+            enqueue(self, e, blob)
             if e and k == "new":
                 self.drive_enqueue(msg, ts, body, blob, e)
                 self.keyword_scan(msg, body)
@@ -912,6 +937,7 @@ class Store:
                         late["received"],
                         late["upd"],
                     )
+                    enqueue(self, late_id, None)
                     if late_id and media and msg["author"] == p:
                         self.job(u, ["deliver_media", late_id], c, delay=2)
             if (
