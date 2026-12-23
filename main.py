@@ -769,26 +769,11 @@ class Bot(Admin):
 
 
 def upload_media(gd, send, row, label, original):
-    import mimetypes
     from datetime import UTC, datetime
 
-    from core import MAX_MEDIA_BYTES, client, file_url, media_dir, unseal
+    from core import media_bytes
 
-    if row["saved"]:
-        raw = unseal((media_dir() / (row["ref"] + ".bin")).read_bytes())
-    else:
-        info = send("getFile", file_id=row["ref"])
-        if not isinstance(info, dict) or (info.get("file_size") or 0) > MAX_MEDIA_BYTES:
-            raise ValueError("unavailable or too large")
-        path = info["file_path"]
-        response = client.get(file_url(path), timeout=120)
-        response.raise_for_status()
-        raw = response.content
-        original = path.rsplit("/", 1)[-1]
-    if not raw or len(raw) > MAX_MEDIA_BYTES:
-        raise ValueError("empty or oversized download")
-    mime = mimetypes.guess_type(original or "file")[0] or "application/octet-stream"
-    ext = mimetypes.guess_extension(mime) or ".bin"
+    raw, mime, ext = media_bytes(send, row, original)
     stamp = datetime.fromtimestamp(row["ts"], UTC)
     name = f"{label} — {row['day']} — {stamp:%H%M%S} — {row['media_kind']} · {row['id']}{ext}"
     # On retry a timed-out create may already have succeeded.
@@ -800,9 +785,17 @@ def upload_media(gd, send, row, label, original):
 
 def drive_worker(name, stop):
     """Isolate Drive from polling, delivery and their database transactions."""
+    import drive_delta
     from gdrive import GDrive
 
     while not stop.is_set():
+        if drive_delta.enabled():
+            try:
+                drive_delta.run(name, stop, Bot)
+            except Exception as exc:
+                logger.warning("Delta worker retry: %s", type(exc).__name__)
+                stop.wait(15)
+            continue
         if not GDrive.configured():
             stop.wait(30)
             continue
@@ -812,7 +805,7 @@ def drive_worker(name, stop):
                 bot = Bot(con, name)
                 bot.drive_client = gd
                 draining = False
-                while not stop.is_set():
+                while not stop.is_set() and not drive_delta.enabled():
                     request = bot.one("select * from drive_requests order by cursor_id limit 1")
                     if request:
                         bot.drive_request(request)
