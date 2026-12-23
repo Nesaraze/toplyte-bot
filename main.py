@@ -8,7 +8,8 @@ from itertools import groupby
 import psycopg
 
 from admin import Admin
-from core import APIError, D, api, db, dec, enc, migrate, now, token
+from core import APIError, D, admin_ids, api, db, dec, enc, migrate, now, token
+from gdrive import DriveBusy, DriveMissing
 from ui import HIDDEN, MENU, PUBLIC
 
 logger = logging.getLogger("spy")
@@ -24,11 +25,24 @@ TYPES = [
 ]
 
 
+_gdrive_flush_lock = threading.Lock()
+
+
+def _safe_drive_name(name):
+    """Keep peer labels safe for local sync without truncating the suffix."""
+    cleaned = "".join(
+        ch if ch not in "/\\\n\r\t" and ord(ch) >= 32 else "-" for ch in name
+    )
+    return " ".join(cleaned.split()).strip()[:100] or "chat"
+
+
 class Bot(Admin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.rates = collections.Counter()
         self.rate_window = None
+        self.drive_worker_enabled = False
+        self.drive_client = None
 
     def checkout(self, x):
         # Only the existing payment bot may route Spy invoices here.
@@ -465,10 +479,6 @@ class Bot(Admin):
             ):
                 for r in self.q("select u,lang from users where ads and not blocked"):
                     self.job(r["u"], ["ad", c[r["lang"]], c["code"]])
-            try:
-                self.gdrive_flush()
-            except Exception:
-                logger.exception("gdrive flush failed")
             # One message a day with activity stats, after 09:00 UTC.
             try:
                 if os.getenv("DIGEST") == "yes":
@@ -518,152 +528,161 @@ class Bot(Admin):
             )
 
     def gdrive_flush(self, force=False):
-        """Push queued plain-text lines and media files to Google Drive."""
-        import mimetypes
-        from datetime import UTC, datetime
-
-        from core import MAX_MEDIA_BYTES, file_url, media_dir, unseal
-        from core import client as http
+        """Synchronous bounded pass. Only the dedicated worker schedules passes."""
         from gdrive import GDrive
 
-        if not GDrive.configured():
+        if not GDrive.configured() or not _gdrive_flush_lock.acquire(blocking=False):
             return None
-        if not force and self.val(
-            "select 1 from health where k='gdrive' and t>%s", now() - 900
-        ):
-            return None
+        try:
+            if not force and (
+                self.val("select 1 from health where k='gdrive' and t>%s", now() - 60)
+                or not self.val("select 1 from drive_outbox where status='pending' limit 1")
+            ):
+                return None
+            gd = self.drive_client or GDrive()
+            try:
+                stats = self._drive_batch(gd)
+                mark(self.con, "gdrive")
+                return stats
+            finally:
+                if not self.drive_client:
+                    gd.close()
+        finally:
+            _gdrive_flush_lock.release()
+
+    def _drive_lines(self, gd, group, label, stats, cutoff):
+        from datetime import UTC, datetime
+
+        key = group["u"], group["p"], group["day"]
+        # Never re-read closed parts. Legacy files larger than the cap stay intact.
+        previous = self.q(
+            "select ts,id,sender,line,part,file_id from drive_outbox where kind='line' "
+            "and status='done' and (u,p,day)=(%s,%s,%s) order by part desc limit 500",
+            *key,
+        ).fetchall()
+        part = previous[0]["part"] if previous else 1
+        previous = [r for r in previous if r["part"] == part]
+        if len(previous) == 500:
+            part += 1
+            previous = []
+        pending = self.q(
+            "select id,ts,sender,line from drive_outbox where kind='line' and status='pending' "
+            "and (u,p,day)=(%s,%s,%s) and updated<=%s order by id limit %s",
+            *key,
+            cutoff,
+            500 - len(previous),
+        ).fetchall()
+        if not pending:
+            return
+        ids = [r["id"] for r in pending]
+        rows = sorted(previous + pending, key=lambda r: (r["ts"], r["id"]))
+        body = "".join(
+            f"[{datetime.fromtimestamp(r['ts'], UTC):%Y-%m-%d %H:%M}] {r['sender']}: {r['line']}\n"
+            for r in rows
+        ).encode()
+        try:
+            cached = previous[0]["file_id"] if previous else None
+            file_id = cached
+            if cached:
+                try:
+                    gd.patch(cached, body, "text/plain")
+                except DriveMissing:
+                    file_id = None
+            if not file_id:
+                suffix = f" · {part}" if part > 1 else ""
+                name = f"{label(group)}{suffix} — {group['day']}.txt"
+                file_id = gd.upload(name, body, "text/plain")
+        except Exception as exc:
+            self._drive_failure(ids, exc, stats)
+            return
+        if previous and cached != file_id:
+            ids.extend(r["id"] for r in previous)
+        # Only acknowledge this snapshot, never rows committed during the HTTP call.
         self.q(
-            "insert into health values('gdrive',%s) on conflict(k) do update set t=excluded.t",
+            "update drive_outbox set status='done',part=%s,file_id=%s,updated=%s,error=null "
+            "where id=any(%s)",
+            part,
+            file_id,
             now(),
+            ids,
         )
-        gd = GDrive()
+        stats["line"] += 1
+
+    def _drive_failure(self, ids, exc, stats):
+        # Don't persist Telegram file URLs (they include the bot token).
+        logger.warning("Drive upload failed: %s", type(exc).__name__)
+        if isinstance(exc, DriveBusy):
+            raise exc
+        rows = self.q(
+            "update drive_outbox set attempts=attempts+1,error=%s,updated=%s,"
+            "status=case when attempts>=4 then 'lost' else 'pending' end "
+            "where id=any(%s) and status='pending' returning status",
+            type(exc).__name__,
+            now(),
+            ids,
+        )
+        stats["lost"] += sum(r["status"] == "lost" for r in rows)
+
+    def _drive_batch(self, gd):
+        from concurrent.futures import ThreadPoolExecutor
+
         stats = {"line": 0, "media": 0, "lost": 0}
         names = {}
 
-        def peer_name(u, p):
-            if (u, p) not in names:
-                row = self.one(
-                    "select who from msgs where u=%s and p=%s order by id desc limit 1",
-                    u,
-                    p,
+        def label(row):
+            key = row["u"], row["p"]
+            if key not in names:
+                who = self.val(
+                    "select who from msgs where u=%s and p=%s order by id desc limit 1", *key
                 )
-                names[(u, p)] = dec(row.get("who")) if row and row.get("who") else str(p)
-            return names[(u, p)]
+                peer = _safe_drive_name(dec(who) if who else str(key[1]))
+                names[key] = f"{peer} [{key[0]}-{key[1]}]"
+            return names[key]
 
+        # Avoid exhausting failed items on consecutive backlog passes.
+        cutoff = now() - 60 if self.drive_client else now()
         for group in self.q(
-            "select distinct u,p,day from drive_outbox "
-            "where kind='line' and status='pending' order by day limit 30"
+            "select u,p,day from drive_outbox where kind='line' and status='pending' "
+            "and updated<=%s group by u,p,day order by min(updated),min(id) limit 60",
+            cutoff,
         ):
-            rows = self.q(
-                "select * from drive_outbox where kind='line' "
-                "and u=%s and p=%s and day=%s order by ts,id",
-                group["u"],
-                group["p"],
-                group["day"],
-            ).fetchall()
-            body = (
-                "\n".join(
-                    f"[{datetime.fromtimestamp(r['ts'], UTC):%Y-%m-%d %H:%M}] "
-                    f"{r['sender']}: {r['line']}"
-                    for r in rows
-                )
-                + "\n"
-            ).encode()
-            try:
-                cached = next((r["file_id"] for r in rows if r["file_id"]), None)
-                if cached:
-                    gd.patch(cached, body, "text/plain")
-                else:
-                    name = f"{peer_name(group['u'], group['p'])} — {group['day']}.txt"
-                    file_id = gd.upload(name, body, "text/plain")
-                    self.q(
-                        "update drive_outbox set file_id=%s where kind='line' "
-                        "and u=%s and p=%s and day=%s",
-                        file_id,
-                        group["u"],
-                        group["p"],
-                        group["day"],
-                    )
-                self.q(
-                    "update drive_outbox set status='done',updated=%s where kind='line' "
-                    "and u=%s and p=%s and day=%s and status='pending'",
-                    now(),
-                    group["u"],
-                    group["p"],
-                    group["day"],
-                )
-                stats["line"] += 1
-            except Exception as exc:
-                logger.exception("gdrive line flush failed")
-                self.q(
-                    "update drive_outbox set attempts=attempts+1,error=%s,updated=%s "
-                    "where kind='line' and u=%s and p=%s and day=%s and status='pending'",
-                    str(exc)[:200],
-                    now(),
-                    group["u"],
-                    group["p"],
-                    group["day"],
-                )
-                self.q(
-                    "update drive_outbox set status='lost' where kind='line' "
-                    "and u=%s and p=%s and day=%s and status='pending' and attempts>=5",
-                    group["u"],
-                    group["p"],
-                    group["day"],
-                )
-        for row in self.q(
+            self._drive_lines(gd, group, label, stats, cutoff)
+
+        media = self.q(
             "select * from drive_outbox where kind='media' and status='pending' "
-            "order by id limit 20"
-        ):
-            try:
-                if row["saved"]:
-                    raw = unseal((media_dir() / (row["ref"] + ".bin")).read_bytes())
-                    cached = self.one(
-                        "select name from media_cache where token=%s", row["ref"]
-                    )
-                    original = (cached or {}).get("name") or "file"
-                else:
-                    info = self.send("getFile", file_id=row["ref"])
-                    if not isinstance(info, dict) or (
-                        info.get("file_size") or 0
-                    ) > MAX_MEDIA_BYTES:
-                        raise ValueError("unavailable or too large")
-                    path = info["file_path"]
-                    response = http.get(file_url(path), timeout=120)
-                    response.raise_for_status()
-                    raw = response.content
-                    original = path.rsplit("/", 1)[-1]
-                if not raw:
-                    raise ValueError("empty download")
-                mime, ext = mimetypes.guess_type(original)
-                ext = ext or mimetypes.guess_extension(mime or "") or ".bin"
-                mime = mime or "application/octet-stream"
-                stamp = datetime.fromtimestamp(row["ts"], UTC)
-                name = (
-                    f"{peer_name(row['u'], row['p'])} — {row['day']} — "
-                    f"{stamp:%H%M%S} — {row['media_kind']} · {row['id']}{ext}"
-                )
-                gd.create(name, raw, mime)
-                self.q(
-                    "update drive_outbox set status='done',updated=%s where id=%s",
-                    now(),
-                    row["id"],
-                )
-                stats["media"] += 1
-            except Exception as exc:
-                logger.exception("gdrive media flush failed")
-                self.q(
-                    "update drive_outbox set attempts=attempts+1,error=%s,updated=%s "
-                    "where id=%s",
-                    str(exc)[:200],
-                    now(),
-                    row["id"],
-                )
-                self.q(
-                    "update drive_outbox set status='lost' where id=%s and attempts>=5",
-                    row["id"],
-                )
-                stats["lost"] += 1
+            "and updated<=%s order by updated,id limit 40",
+            cutoff,
+        ).fetchall()
+        # Only HTTP/file work runs in parallel. Keep SQL and UI state on this thread.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for start in range(0, len(media), 2):
+                jobs = []
+                for row in media[start : start + 2]:
+                    original = None
+                    if row["saved"]:
+                        original = self.val(
+                            "select name from media_cache where token=%s", row["ref"]
+                        )
+                    job = pool.submit(upload_media, gd, self.send, row, label(row), original)
+                    jobs.append((row["id"], job))
+                busy = None
+                for item_id, job in jobs:
+                    try:
+                        job.result()
+                    except DriveBusy as exc:
+                        busy = exc
+                        self.q("update drive_outbox set error='DriveBusy' where id=%s", item_id)
+                    except Exception as exc:
+                        self._drive_failure([item_id], exc, stats)
+                    else:
+                        self.q(
+                            "update drive_outbox set status='done',updated=%s,error=null where id=%s",
+                            now(),
+                            item_id,
+                        )
+                        stats["media"] += 1
+                if busy:
+                    raise busy
         return stats
 
     def work(self):
@@ -747,6 +766,70 @@ class Bot(Admin):
                     j["batch"],
                 )
             return True
+
+
+def upload_media(gd, send, row, label, original):
+    import mimetypes
+    from datetime import UTC, datetime
+
+    from core import MAX_MEDIA_BYTES, client, file_url, media_dir, unseal
+
+    if row["saved"]:
+        raw = unseal((media_dir() / (row["ref"] + ".bin")).read_bytes())
+    else:
+        info = send("getFile", file_id=row["ref"])
+        if not isinstance(info, dict) or (info.get("file_size") or 0) > MAX_MEDIA_BYTES:
+            raise ValueError("unavailable or too large")
+        path = info["file_path"]
+        response = client.get(file_url(path), timeout=120)
+        response.raise_for_status()
+        raw = response.content
+        original = path.rsplit("/", 1)[-1]
+    if not raw or len(raw) > MAX_MEDIA_BYTES:
+        raise ValueError("empty or oversized download")
+    mime = mimetypes.guess_type(original or "file")[0] or "application/octet-stream"
+    ext = mimetypes.guess_extension(mime) or ".bin"
+    stamp = datetime.fromtimestamp(row["ts"], UTC)
+    name = f"{label} — {row['day']} — {stamp:%H%M%S} — {row['media_kind']} · {row['id']}{ext}"
+    # On retry a timed-out create may already have succeeded.
+    if row["error"]:
+        gd.upload(name, raw, mime)
+    else:
+        gd.create(name, raw, mime)
+
+
+def drive_worker(name, stop):
+    """Isolate Drive from polling, delivery and their database transactions."""
+    from gdrive import GDrive
+
+    while not stop.is_set():
+        if not GDrive.configured():
+            stop.wait(30)
+            continue
+        gd = GDrive()
+        try:
+            with db() as con:
+                bot = Bot(con, name)
+                bot.drive_client = gd
+                draining = False
+                while not stop.is_set():
+                    request = bot.one("select * from drive_requests order by cursor_id limit 1")
+                    if request:
+                        bot.drive_request(request)
+                    stats = bot.gdrive_flush(force=draining)
+                    draining = bool(
+                        stats
+                        and (stats["line"] or stats["media"])
+                        and bot.val(
+                            "select 1 from drive_outbox where status='pending' and updated=0 limit 1"
+                        )
+                    )
+                    stop.wait(1 if request or draining else 5)
+        except Exception as exc:
+            logger.warning("Drive worker retry: %s", type(exc).__name__)
+            stop.wait(60)
+        finally:
+            gd.close()
 
 
 def mark(con, k):
@@ -941,6 +1024,26 @@ def serve_prime(name, stop):
                     continue
 
 
+def startup_notices(b, rev):
+    crash = b.val("select detail from audit where kind='crashed' order by t desc limit 1")
+    if crash:
+        why = dec(crash) or "unknown"
+        b.alert(
+            "restart_crash",
+            f"⚠️ Перезапуск после сбоя: {why}|⚠️ Restarted after a crash: {why}",
+        )
+        b.q("delete from audit where kind='crashed'")
+    stored = b.val("select detail from audit where kind='git_rev' order by t desc limit 1")
+    prev = dec(stored) if stored else None
+    if rev and prev and prev != rev:
+        b.alert(
+            "update_applied",
+            f"⬆️ Код обновлён: {prev} → {rev}|⬆️ Code updated: {prev} → {rev}",
+        )
+    if rev and prev != rev:
+        b.q("insert into audit values(%s,%s,'git_rev',%s)", 0, now(), enc(rev))
+
+
 def run():
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -948,8 +1051,7 @@ def run():
     )
     logger.info("starting Toplyte Spy Bot")
     enc("check")
-    if not all(int(x) > 0 for x in os.environ["ADMIN_IDS"].split(",")):
-        raise ValueError
+    admin_ids(os.environ["ADMIN_IDS"])
     with db() as con:
         if not con.execute("select pg_try_advisory_lock(743102)").fetchone()[
             "pg_try_advisory_lock"
@@ -979,6 +1081,7 @@ def run():
                 ],
             )
         b = Bot(con, me["username"])
+        b.drive_worker_enabled = True
         # What happened while the process was away: a crash, a restart
         # after an update, or the very first boot.
         try:
@@ -992,27 +1095,8 @@ def run():
                 cwd=os.path.dirname(os.path.abspath(__file__)),
             )
             rev = rev_run.stdout.strip() or None
-            crash_row = b.one(
-                "select detail from audit where kind='crashed' order by t desc limit 1"
-            )
-            if crash_row:
-                why = dec(crash_row) or "unknown"
-                b.alert(
-                    "restart_crash",
-                    f"⚠️ Перезапуск после сбоя: {why}|⚠️ Restarted after a crash: {why}",
-                )
-                b.q("delete from audit where kind='crashed'")
-            prev_row = b.one(
-                "select detail from audit where kind='git_rev' order by t desc limit 1"
-            )
-            prev = dec(prev_row) if prev_row else None
-            if rev and prev and prev != rev:
-                b.alert(
-                    "update_applied",
-                    f"⬆️ Код обновлён: {prev} → {rev}|⬆️ Code updated: {prev} → {rev}",
-                )
-            if rev and prev != rev:
-                b.q("insert into audit values(%s,%s,'git_rev',%s)", 0, now(), enc(rev))
+            with con.transaction():
+                startup_notices(b, rev)
         except Exception:
             logger.exception("startup notice failed")
         import signal
@@ -1022,7 +1106,7 @@ def run():
         stop = threading.Event()
         threads = [
             threading.Thread(target=fn, args=(b.name, stop), daemon=True)
-            for fn in (payment_server, worker)
+            for fn in (payment_server, worker, drive_worker)
         ]
 
         def terminate(*_):

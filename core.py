@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -224,7 +225,17 @@ def api(method, files=None, **args):
     return data["result"]
 
 
+@lru_cache(maxsize=8)
+def admin_ids(raw):
+    ids = frozenset(int(x) for x in raw.split(","))
+    if min(ids) <= 0:
+        raise ValueError("ADMIN_IDS must contain positive IDs")
+    return ids
+
+
 class Store:
+    """One instance per connection/worker; never share UI state across threads."""
+
     def __init__(self, con, name, send=api):
         self.reply_tests = {}
         self.test_peers = {}
@@ -239,9 +250,9 @@ class Store:
             key,
             now(),
         ):
-            for uid in os.environ["ADMIN_IDS"].split(","):
-                if self.user(int(uid)):
-                    self.job(int(uid), ["alert", message])
+            for uid in admin_ids(os.environ["ADMIN_IDS"]):
+                if self.user(uid):
+                    self.job(uid, ["alert", message])
 
     def drive_enqueue(self, msg, ts, body, media, event):
         """Queue a decrypted line (and its media) for the Google Drive backup.
@@ -251,48 +262,56 @@ class Store:
         state in the admin panel.
         """
         try:
-            day = datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d")
-            sender = dec(msg["who"]) if msg["author"] == msg["p"] else "Owner"
-            kind = ref = None
-            saved = False
-            if media:
-                value = dec(media)
-                kind, ref = value[0], value[1]
-                saved = len(value) > 2 and bool(value[2])
-            text = dec(body).strip() if body else ""
-            if text:
-                self.q(
-                    "insert into drive_outbox(kind,u,p,day,ts,sender,line,event) "
-                    "values('line',%s,%s,%s,%s,%s,%s,%s) on conflict do nothing",
-                    msg["u"],
-                    msg["p"],
-                    day,
-                    ts,
-                    sender,
-                    text,
-                    event,
-                )
-            if kind:
-                self.q(
-                    "insert into drive_outbox(kind,u,p,day,ts,sender,media_kind,ref,saved,event) "
-                    "values('media',%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing",
-                    msg["u"],
-                    msg["p"],
-                    day,
-                    ts,
-                    sender,
-                    kind,
-                    ref,
-                    saved,
-                    event,
-                )
+            # A failed SQL statement must not abort the enclosing update.
+            with self.con.transaction():
+                return self._enqueue_parts(msg, ts, body, media, event)
         except Exception:
             logger.exception("drive enqueue failed")
+            return False
+
+    def _enqueue_parts(self, msg, ts, body, media, event):
+        added = 0
+        day = datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d")
+        sender = dec(msg["who"]) if msg["author"] == msg["p"] else "Owner"
+        kind = ref = None
+        saved = False
+        if media:
+            value = dec(media)
+            kind, ref = value[0], value[1]
+            saved = len(value) > 2 and bool(value[2])
+        text = dec(body).strip() if body else ""
+        if text:
+            added += self.q(
+                "insert into drive_outbox(kind,u,p,day,ts,sender,line,event) "
+                "values('line',%s,%s,%s,%s,%s,%s,%s) on conflict do nothing",
+                msg["u"],
+                msg["p"],
+                day,
+                ts,
+                sender,
+                text,
+                event,
+            ).rowcount
+        if kind:
+            added += self.q(
+                "insert into drive_outbox(kind,u,p,day,ts,sender,media_kind,ref,saved,event) "
+                "values('media',%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict do nothing",
+                msg["u"],
+                msg["p"],
+                day,
+                ts,
+                sender,
+                kind,
+                ref,
+                saved,
+                event,
+            ).rowcount
+        return bool(added)
 
     def keyword_scan(self, msg, body):
         """Notify admins when a tracked word appears in a monitored chat."""
         try:
-            words = self.q("select word from keywords where u=%s", msg["u"])
+            words = self.q("select word from keywords where u=%s", msg["u"]).fetchall()
             if not words:
                 return
             text = dec(body)
@@ -363,7 +382,7 @@ class Store:
 
     @staticmethod
     def permanent(u):
-        return str(u) in os.getenv("ADMIN_IDS", "").split(",")
+        return u in admin_ids(os.environ["ADMIN_IDS"])
 
     def access_label(self, u):
         return (
@@ -506,19 +525,32 @@ class Store:
             return None
         name = token()
         try:
-            (media_dir() / (name + ".bin")).write_bytes(seal(raw))
+            dest = media_dir() / (name + ".bin")
+            stream = dest.open("xb")
         except OSError:
             return None
-        self.q(
-            "insert into media_cache(token,kind,size,name,created,owner_id) "
-            "values(%s,%s,%s,%s,%s,%s) on conflict do nothing",
-            name,
-            kind,
-            len(raw),
-            Path(path).name,
-            now(),
-            owner,
-        )
+        registered = False
+        try:
+            try:
+                with stream:
+                    stream.write(seal(raw))
+            except OSError:
+                return None
+            self.q(
+                "insert into media_cache(token,kind,size,name,created,owner_id) "
+                "values(%s,%s,%s,%s,%s,%s)",
+                name,
+                kind,
+                len(raw),
+                Path(path).name,
+                now(),
+                owner,
+            )
+            registered = True
+        finally:
+            # SQL may have aborted the transaction. Cleanup must not run SQL.
+            if not registered:
+                dest.unlink(missing_ok=True)
         return [kind, name, True]
 
     def prune_media(self, u=None):
@@ -912,6 +944,8 @@ class Store:
             return False
         info = self.one("select * from checkout_links where oid=%s for update", o["id"])
         charge = x.get("telegram_payment_charge_id")
+        if refund and not charge:
+            return False
         if charge and not refund:
             self.q("select pg_advisory_xact_lock(25,hashtext(%s))", charge)
             if self.val("select 1 from payments where charge=%s", charge):
@@ -923,7 +957,7 @@ class Store:
                 )
                 if not receipt:
                     return False
-                o["id"] = receipt
+                o = dict(o, id=receipt)
             elif charge:
                 until = x.get("until_t")
                 if (
@@ -951,8 +985,7 @@ class Store:
                 )
                 self.q("insert into renewals values(%s,%s,%s,%s)", charge, o["id"], receipt, until)
                 self.q("update orders set status='paid' where id=%s", o["id"])
-                o["id"] = receipt
-                o["status"] = "checked"
+                o = dict(o, id=receipt, status="checked", days=30, target=None)
             elif self.has_subscription(u):
                 return False
         elif x.get("recurring", False) is not False or x.get("until_t") is not None:
@@ -995,7 +1028,7 @@ class Store:
                     if info["coupon"]
                     else 0
                 )
-                if max(1, (plan["stars"] * (100 - pct) + 50) // 100) != o["stars"]:
+                if pct is None or max(1, (plan["stars"] * (100 - pct) + 50) // 100) != o["stars"]:
                     return False
             if info.get("coupon"):
                 if not self.val(
@@ -1092,18 +1125,18 @@ WALLET_SOCKET = "\0toplyte.prime.wallet.11"
 
 
 _IDENTITY_TTL = 5.0
-_identity_cache = {"at": 0.0, "value": None}
+_identity_cache = {"at": float("-inf"), "value": None}
+_identity_lock = threading.Lock()
 
 
 def wallet_identity():
     # Every invoice and every health tick resolves the service identity.
     # systemctl can take up to the 0.8 s timeout, so cache the result briefly.
-    at = time.monotonic()
-    if at - _identity_cache["at"] < _IDENTITY_TTL:
+    with _identity_lock:
+        if time.monotonic() - _identity_cache["at"] >= _IDENTITY_TTL:
+            _identity_cache["value"] = _read_wallet_identity()
+            _identity_cache["at"] = time.monotonic()
         return _identity_cache["value"]
-    _identity_cache["at"] = at
-    _identity_cache["value"] = _read_wallet_identity()
-    return _identity_cache["value"]
 
 
 def _read_wallet_identity():
@@ -1129,7 +1162,11 @@ def _read_wallet_identity():
         if props["ActiveState"] != "active" or pid <= 1:
             return None
         status = Path(f"/proc/{pid}/status").read_text()
-        uid = int(next(line for line in status.splitlines() if line.startswith("Uid:")).split()[2])
+        # Linux SO_PEERCRED reports the effective UID (real, effective, saved, fs).
+        _, _, effective, *_ = next(
+            line for line in status.splitlines() if line.startswith("Uid:")
+        ).split()
+        uid = int(effective)
         return pid, uid
     except (OSError, ValueError, KeyError, StopIteration, IndexError, subprocess.SubprocessError):
         return None

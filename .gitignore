@@ -6,6 +6,7 @@
 *.p12
 *.conf
 source.json
+gdrive.json
 *credentials*.json
 *token*.json
 .release/

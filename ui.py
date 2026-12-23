@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from archive import Archive, period
-from core import POL, D, date, dec, enc, now, token
+from core import POL, D, admin_ids, date, dec, enc, now, token
 
 PUBLIC = (
     "start",
@@ -76,6 +76,7 @@ class UI(Archive):
         self.admin = self.permanent(u)
         self.role = "owner" if self.admin else self.val("select role from team where u=%s", u)
         self.edit_id = None
+        self.delivery_link = None
         self.photo = False
         self.back = ["home"]
 
@@ -168,12 +169,12 @@ class UI(Archive):
                 )
             if (
                 a == ["connect"]
-                or isinstance(a, list)
-                and a[0] == "buy"
-                and a[2] == 30
-                or isinstance(a, str)
-                and a.startswith(("https://t.me/$", "https://t.me/invoice/"))
-                and (label.startswith(("👑", "🔥")) or len(buttons) == 1)
+                or (isinstance(a, list) and a[0] == "buy" and a[2] == 30)
+                or (
+                    isinstance(a, str)
+                    and a.startswith(("https://t.me/$", "https://t.me/invoice/"))
+                    and (label.startswith(("👑", "🔥")) or len(buttons) == 1)
+                )
             ):
                 b["style"] = "success"
             if a == ["admin", "gift"]:
@@ -473,7 +474,7 @@ class UI(Archive):
             i = self.val(
                 "insert into tickets(u,body,t) values(%s,%s,%s) returning id", self.u, enc(s), now()
             )
-            for v in set(map(int, os.environ["ADMIN_IDS"].split(","))) | {
+            for v in admin_ids(os.environ["ADMIN_IDS"]) | {
                 row["u"] for row in self.q("select u from team")
             }:
                 if self.user(int(v)):

@@ -35,7 +35,5 @@ jobs:
           pip install -r requirements-dev.txt
       - name: Lint
         run: ruff check .
-      - name: Test
-        run: pytest -q
-      - name: Coverage
-        run: pytest -q --cov=. --cov-report=term-missing
+      - name: Tests and coverage
+        run: pytest -q --cov=. --cov-report=term-missing --cov-fail-under=75
