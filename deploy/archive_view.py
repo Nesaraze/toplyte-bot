@@ -1,4 +1,4 @@
-"""Offline Archive v29 presentation. No network, DB access or file writes.
+"""Offline Archive v29 presentation. No network, database or credential access.
 
 Render each conversation and its lightweight preview from the same event stream.
 Only generated relative paths are used for links. Never insert raw message HTML.
@@ -7,7 +7,7 @@ Only generated relative paths are used for links. Never insert raw message HTML.
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from html import escape
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 LOCAL = timezone(timedelta(hours=3))
@@ -39,7 +39,7 @@ def url(path):
         or path.startswith("/")
         or "\\" in path
         or ".." in PurePosixPath(path).parts
-        or ":" in path
+        or ":" in path.split("/", 1)[0]
     ):
         raise ValueError("Expected a relative archive path")
     return quote(path, safe="/")
@@ -76,7 +76,7 @@ class Attachment:
         link = f'<a download class="file" href="{href}">{icon("file") if not preview else ""}{name}{size}</a>'
         if preview:
             return "<p>" + link + "</p>"
-        if self.kind == "photo" and ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        if self.kind in ("photo", "sticker") and ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
             return f'<a href="{href}" target="_blank" rel="noopener"><img loading="lazy" src="{href}" alt="{name}"></a>'
         if self.kind in ("video", "video_note", "animation") and ext in (
             ".mp4",
@@ -108,8 +108,9 @@ class Message:
     text: str
     # Ordered revisions after the original, each with its own timestamp.
     edits: tuple[tuple[int, str], ...] = ()
-    deleted: int | None = None
+    deleted: int | None = None  # 0: deletion observed, time unknown
     media: tuple[Attachment, ...] = ()
+    missing_media: bool = False
 
     @property
     def latest(self):
@@ -119,17 +120,26 @@ class Message:
         dt = stamp(self.time)
         side = "out" if self.outgoing else "in"
         flags = " ".join(key for key in ("deleted", "edits", "media") if getattr(self, key))
+        if self.deleted == 0:
+            flags += " deleted"
+        if self.missing_media and not self.media:
+            flags += " media"
         if preview:
             align = "right" if self.outgoing else "left"
-            bg = "#ffe7e9" if self.deleted else "#dcecff" if self.outgoing else "#f0f3f7"
+            bg = (
+                "#ffe7e9" if self.deleted is not None else "#dcecff" if self.outgoing else "#f0f3f7"
+            )
             result = f'<div align="{align}" style="margin:9px 0;break-inside:avoid"><div style="display:inline-block;max-width:85%;text-align:left;background:{bg};color:#192536;border-radius:14px;padding:10px 14px;overflow-wrap:anywhere"><b>{"Вы" if self.outgoing else "Собеседник"}</b><br>'
         else:
             result = (
                 f'<article class="{side} {flags}" data-day="{dt:%Y-%m-%d}"><div class="bubble">'
             )
-        if self.deleted:
-            result += f'<div class="removed">{icon("trash") if not preview else ""}<b>Удалено · {stamp(self.deleted):%d.%m %H:%M}</b></div>'
+        if self.deleted is not None:
+            when = f" · {stamp(self.deleted):%d.%m %H:%M}" if self.deleted else ""
+            result += f'<div class="removed">{icon("trash") if not preview else ""}<b>Удалено{when}</b></div>'
         result += "".join(m.html(preview) for m in self.media)
+        if self.missing_media:
+            result += "<div><small>Вложение недоступно</small></div>"
         if self.edits:
             history = [(self.time, self.text), *self.edits[:-1]]
             old = "".join(
@@ -146,8 +156,8 @@ class Message:
         result += (
             '<span class="content" style="white-space:pre-wrap">' + escape(self.latest) + "</span>"
         )
-        edited = f"изм. {stamp(self.edits[-1][0]):%H:%M} · " if self.edits else ""
-        result += f' <small class="time">{edited}{dt:%H:%M}</small>'
+        edited = f" · изм. {stamp(self.edits[-1][0]):%H:%M}" if self.edits else ""
+        result += f' <small class="time">{dt:%H:%M}{edited}</small>'
         return result + ("</div></div>" if preview else "</div></article>")
 
 
@@ -158,6 +168,7 @@ class Chat:
     latest: int
     snippet: str
     count: int
+    identity: str = ""
 
 
 CSS = """
@@ -472,13 +483,14 @@ def directory(chats, preview=False):
         name = escape(c.name)
         dt = stamp(c.latest)
         desc = escape(c.snippet[:84])
+        identity = escape(c.identity)
         if preview:
             result.append(
-                f'<p><a href="{path}preview.html"><b>{name}</b></a> · {dt:%d.%m.%Y %H:%M}<br>{desc}</p><hr>'
+                f'<p><a href="{path}preview.html"><b>{name}</b></a> · {dt:%d.%m.%Y %H:%M}<br>{identity} · Сообщений: {c.count}<br>{desc}</p><hr>'
             )
         else:
             result.append(
-                f'''<a class="item {"active" if i == 0 else ""}" href="{path}chat.html">{avatar(c.name)}<div class="grow"><div class="row"><b class="cut grow">{name}</b><small>{dt:%d.%m %H:%M}</small></div><p class="cut">{desc}</p><small>Сообщений: {c.count}</small></div></a>'''
+                f'''<a class="item {"active" if i == 0 else ""}" href="{path}chat.html">{avatar(c.name)}<div class="grow"><div class="row"><b class="cut grow">{name}</b><small>{dt:%d.%m %H:%M}</small></div><p class="cut">{desc}</p><small>Сообщений: {c.count}</small><div class="cut sub">{identity}</div></div></a>'''
             )
     if preview:
         return "".join(result) + "</body></html>"
@@ -497,7 +509,7 @@ def conversation(chat, messages, preview=False):
     if preview:
         yield (
             simple()
-            + f'<a href="{back}preview.html">← Все чаты</a><h2>{name}</h2><p>Время МСК · Сообщений: {chat.count}</p>'
+            + f'<a href="{back}preview.html">← Все чаты</a><h2>{name}</h2><p>Время МСК · Сообщений: {chat.count}<br>{escape(chat.identity)}</p>'
         )
     else:
         chips = "".join(
@@ -509,7 +521,7 @@ def conversation(chat, messages, preview=False):
                 ("media", "media", "Медиа"),
             ]
         )
-        yield f'''<body class="chat"><header><div><div class="row"><a class="action back" href="{back}index.html" aria-label="Все чаты">{icon("back")}</a>{avatar(chat.name)}<div class="grow"><h1 class="cut">{name}</h1><div class="sub cut" id="counter" aria-live="polite">Сообщений: {chat.count} · МСК</div></div>
+        yield f'''<body class="chat"><header><div><div class="row"><a class="action back" href="{back}index.html" aria-label="Все чаты">{icon("back")}</a>{avatar(chat.name)}<div class="grow"><h1 class="cut" title="{escape(chat.identity)}">{name}</h1><div class="sub cut" id="counter" aria-live="polite">Сообщений: {chat.count} · МСК</div></div>
 <label id="calendar" title="Выбрать дату" class="action">{icon("date")}<input type="date" id="day" aria-label="Дата"></label>
 <a href="preview.html" target="_blank" rel="noopener" class="action" title="Простой вид" aria-label="Простой вид">{icon("paper")}</a>{action("theme", "Тема")}</div>
 <div class="tools">{search("Поиск по сообщениям")}<div class="chips">{chips}</div></div><button id="clear" hidden></button></div></header><main class="thread">'''
@@ -527,3 +539,104 @@ def conversation(chat, messages, preview=False):
             f'<div id="empty" class="empty" hidden>Нет сообщений · <button id="reset">Сбросить фильтры</button></div></main><div class="jump">{action("up", "К началу")}{action("down", "В конец")}</div>'
             + finish()
         )
+
+
+class ArchiveView:
+    """Adapter for the decoded, chat-ordered v29 cursor. Buffer one chat only."""
+
+    def __init__(self):
+        self.chats = []
+        self.path = None
+        self.messages = {}
+
+    def begin(self, path, name, owner, peer):
+        self.close_chat()
+        self.path = path
+        self.name = str(name or peer)
+        self.peer = peer
+        self.identity = f"User {int(owner)} · peer {int(peer)}"
+        self.latest = 0
+        self.last_id = None
+
+    def add(self, key, mo, eo):
+        # A delete has no Telegram ts; received is when the bot observed it.
+        ts = int(eo.get("ts") or eo.get("received") or 0)
+        activity = ts or int(mo.get("t") or 0)
+        if activity >= self.latest:
+            self.latest = activity
+            self.last_id = key
+        if key not in self.messages:
+            self.messages[key] = (int(mo.get("t") or ts), mo.get("author") != self.peer, [])
+        media = eo.get("media") or {}
+        item = None
+        if media.get("file"):
+            ref = media["file"]
+            url(ref)
+            if PurePosixPath(ref).parent != PurePosixPath("Media"):
+                raise ValueError("Expected a chat media file")
+            file = self.path / ref
+            item = Attachment(media["kind"], ref, file.name, file.stat().st_size)
+        self.messages[key][2].append(
+            (
+                eo.get("k"),
+                ts if eo.get("k") == "del" else activity,
+                int(eo.get("id") or 0),
+                str(eo.get("body") or ""),
+                item,
+                bool(media and not item),
+            )
+        )
+
+    @staticmethod
+    def message(t, outgoing, events):
+        versions = []
+        files = {}
+        missing = False
+        deleted = None
+        for kind, ts, _, text, item, unavailable in sorted(
+            events, key=lambda e: (e[0] != "new", e[1], e[2])
+        ):
+            if kind == "del":
+                deleted = ts
+            else:
+                versions.append((ts, text))
+            if item:
+                files[item.path] = item
+            missing |= unavailable
+        if all(e[0] != "new" for e in events):
+            versions.insert(0, (t, "Исходное сообщение недоступно"))
+        return Message(
+            t,
+            outgoing,
+            versions[0][1],
+            tuple(versions[1:]),
+            deleted,
+            tuple(files.values()),
+            missing,
+        )
+
+    def close_chat(self):
+        if self.path is None:
+            return
+        rows = []
+        snippet = ""
+        for key, values in self.messages.items():
+            row = self.message(*values)
+            rows.append(row)
+            if key == self.last_id:
+                snippet = (
+                    "Сообщение удалено" if row.deleted is not None else row.latest or "Вложение"
+                )
+        chat = Chat(self.name, str(self.path), self.latest, snippet[:84], len(rows), self.identity)
+        self.chats.append(chat)
+        self.messages.clear()
+        rows.sort(key=lambda m: m.time)
+        for preview, name in ((False, "chat.html"), (True, "preview.html")):
+            with (self.path / name).open("w", encoding="utf8") as stream:
+                stream.writelines(conversation(chat, rows, preview))
+        self.path = None
+
+    def finish(self):
+        self.close_chat()
+        for preview, name in ((False, "index.html"), (True, "preview.html")):
+            Path(name).write_text(directory(self.chats, preview), encoding="utf8")
