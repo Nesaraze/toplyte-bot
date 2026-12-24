@@ -1,11 +1,14 @@
+import ctypes
 import hashlib
 import io
 import json
 import os
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
+import pgserver
 import pytest
 
 import drive_delta
@@ -51,10 +54,10 @@ def test_inventory(state, monkeypatch):
         and report["free"] == 100
     )
     data = b"bad"
-    with pytest.raises(ValueError, match="mismatch"):
+    with pytest.raises(ops.Failure, match="mismatch"):
         ops.audit_drive()
     files.append(file)
-    with pytest.raises(ValueError, match="unique"):
+    with pytest.raises(ops.Failure, match="unique"):
         ops.audit_drive()
     ops.periodic("inventory", 100, ops.audit_drive)
     assert ops.read(state / "inventory.json")["error"]
@@ -143,7 +146,18 @@ def test_backup(state, monkeypatch):
         assert "secret" not in str(argv)
 
     monkeypatch.setattr(os, "execve", execute)
+    libpq = ctypes.CDLL(str(Path(pgserver.__file__).parent / "pginstall/lib/libpq.so.5"))
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: libpq)
     exec(ops.DUMP, {})
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "dbname=test user=bot host=/run/postgresql password='secret!' sslmode=require",
+    )
+    exec(ops.DUMP, {})
+    for bad in ("user=bot", "not a connection"):
+        monkeypatch.setenv("DATABASE_URL", bad)
+        with pytest.raises(SystemExit):
+            exec(ops.DUMP, {})
 
 
 def test_heartbeats_and_recovery(state, monkeypatch):
@@ -195,8 +209,6 @@ def test_owner_dashboard_and_alerts(b, state):
 
 
 def test_install_checks_user_and_writes_isolated_units(state, monkeypatch):
-    from pathlib import Path
-
     repo = state / "repo-dir"
     repo.mkdir()
     (repo / ".git").mkdir()
@@ -231,10 +243,78 @@ def test_install_checks_user_and_writes_isolated_units(state, monkeypatch):
         ops.install(repo)
     user = "toplytespy"
     ops.install(repo)
+    dropin = state / "toplyte-spy.service.d/80-toplyte-health.conf"
+    dropin.write_text(ops.OLD_DROPIN)
+    ops.BIN.write_bytes(b"known")
+    monkeypatch.setattr(ops, "PREVIOUS", hashlib.sha256(b"known").hexdigest())
     ops.install(repo)
+    assert dropin.read_text() == ops.DROPIN
     assert ("enable", "--now", "toplyte-ops.timer") in calls
     assert (state / "ops.enabled").is_file()
     assert ops.BIN.read_bytes() == Path(ops.__file__).read_bytes()
     ops.BIN.write_bytes(b"foreign")
     with pytest.raises(ValueError, match="differs"):
         ops.install(repo)
+
+
+def test_missing_changes(state, monkeypatch):
+    latest = hashlib.sha256(b"latest").hexdigest()
+    (state / "target").write_text("secret:folder/Archive-v29\n" + latest + "  latest.json\n")
+
+    def run(args, **kwargs):
+        if args[5] == "cat":
+            return SimpleNamespace(returncode=0, stdout=b"latest")
+        assert args[5] == "lsjson"
+        return SimpleNamespace(returncode=3, stderr=b"secret")
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    def verify(reason):
+        ops.periodic("inventory", 0, ops.audit_drive)
+        result = ops.read(state / "inventory.json")
+        assert result["error"] and result["reason"] == reason
+        assert "secret" not in str(result)
+
+    verify("probe_not_prepared")
+    (state / "outgoing").mkdir()
+    (state / "outgoing/pending.zip").touch()
+    verify("changes_missing_probe_pending")
+    (state / "hourly").touch()
+    verify("changes_missing_after_upload")
+
+
+def test_preflight_failure(state, monkeypatch):
+    def fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(64, "secret")
+
+    monkeypatch.setattr(ops.shutil, "disk_usage", lambda path: SimpleNamespace(free=2**32))
+    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(ops.Failure, match="invalid_dsn"):
+        ops.backup(test=True)
+    assert not list(state.glob("*.partial"))
+
+
+def test_check_runs_both_probes_without_rotating_backups(state, monkeypatch, capsys):
+    def backup(test):
+        assert test
+
+    monkeypatch.setattr(ops, "backup", backup)
+    monkeypatch.setattr(ops, "audit_drive", lambda: dict(checked=1, count=1, probe=True))
+    ops.check()
+    out = capsys.readouterr().out
+    assert "PostgreSQL OK" in out and "Drive SHA-256 OK" in out and "probe: True" in out
+
+    def bad(test):
+        raise ValueError("secret")
+
+    monkeypatch.setattr(ops, "backup", bad)
+
+    def missing():
+        raise ops.Failure("probe_not_prepared")
+
+    monkeypatch.setattr(ops, "audit_drive", missing)
+    with pytest.raises(SystemExit):
+        ops.check()
+    out = capsys.readouterr().out
+    assert "secret" not in out and "PostgreSQL FAILED" in out and "Drive not verified" in out
+    assert "Probe not prepared" in monitoring.inventory(lambda x: x.split("|")[-1])
