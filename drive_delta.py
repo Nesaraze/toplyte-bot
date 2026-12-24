@@ -102,6 +102,14 @@ def acknowledge(bot):
                 today=today,
             )
             bot.q(
+                """insert into drive_batches values(%s,%s,%s,%s) on conflict do nothing""",
+                sha,
+                ack["at"],
+                totals["messages"],
+                totals["files"],
+            )
+            bot.q("delete from drive_batches where confirmed<%s", ack["at"] - 31 * 86400)
+            bot.q(
                 """insert into health(k,t,detail) values('delta_batch',%s,%s)
                    on conflict(k) do update set t=excluded.t,detail=excluded.detail""",
                 ack["at"],
@@ -133,6 +141,7 @@ def prepare(bot):
         "insert into health(k,t) values('delta_check',%s) on conflict(k) do update set t=excluded.t",
         now(),
     )
+    bot.q("insert into health(k,t) values('delta_tracking',%s) on conflict do nothing", now())
     # Do not send user data until a data-free probe completes its round trip.
     if not (ROOT / "hourly").exists():
         rows = []

@@ -291,6 +291,7 @@ def test_verified_counts_replay_midnight_and_queue(b, spool):
     confirm()
     stats = delta.batch_stats(b)
     assert stats["messages"] == stats["files"] == stats["today"] == 1
+    assert b.val("select count(*) from drive_batches where messages=1 and files=1") == 1
     b.clock[0] += 30
     event(b, m=2)
     delta.prepare(b)

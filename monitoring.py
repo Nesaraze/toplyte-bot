@@ -61,7 +61,17 @@ def read(name):
                     ]
                 elif k in ("error", "ok") and type(v) is bool:
                     result[k] = v
-                elif k == "state" and isinstance(v, str) and v in STATES:
+                elif (
+                    k == "state"
+                    and isinstance(v, str)
+                    and (
+                        v in STATES
+                        or (
+                            name in ("snapshot", "integrity")
+                            and v in ("running", "busy", "ok", "failed")
+                        )
+                    )
+                ):
                     result[k] = v
                 elif (
                     k == "reason" and isinstance(v, str) and re.fullmatch("[a-zA-Z0-9_-]{1,48}", v)
@@ -90,6 +100,8 @@ def size_label(n):
         return f"{n} B"
     if n < 2**20:
         return f"{n / 1024:.1f} KiB"
+    if n >= 2**30:
+        return f"{n / 2**30:.2f} GiB"
     return f"{n / 2**20:.1f} MiB"
 
 
@@ -218,6 +230,9 @@ def notify(bot):
         )
     if not drive_delta.enabled():
         return
+    daily = read("daily")
+    if daily.get("error") and 0 <= now() - daily.get("attempt", 0) < 3600:
+        bot.alert("daily_failed", "Ошибка суточного архива: /gdrive|Daily archive failed: /gdrive")
     inv = read("inventory")
     if inv.get("error") or overdue(inv, 1800):
         bot.alert("inventory", "Проверьте аудит ZIP: /gdrive|Check ZIP audit: /gdrive")

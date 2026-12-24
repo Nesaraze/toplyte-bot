@@ -12,7 +12,8 @@ import sys
 import tempfile
 import time
 import urllib.request
-from datetime import datetime
+import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 STATE = Path("/var/lib/spy-drive-status")
@@ -125,7 +126,7 @@ def recent_archives(batches):
     return recent
 
 
-def audit_drive():
+def destination():
     # Only trust the destination recorded by the existing root-owned full job.
     remote, expected = (STATE / "target").read_text().splitlines()
     if remote.startswith("-") or not re.fullmatch(r"[\w. -]+:[^\r\n]*/Archive-v29", remote):
@@ -133,6 +134,15 @@ def audit_drive():
     latest = rc("cat", remote + "/LATEST.json", "--count", "65536")
     if hashlib.sha256(latest).hexdigest() != expected.split()[0]:
         raise Failure("latest_mismatch")
+    return remote
+
+
+def is_batch(name):
+    return re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[a-f0-9]{64}\.zip", name)
+
+
+def audit_drive():
+    remote = destination()
     folder = remote + "/Changes"
     receipt = read(STATE / "minute.json")
     scanned = int(time.time())
@@ -146,7 +156,7 @@ def audit_drive():
         if not (STATE / "outgoing/pending.zip").exists():
             raise Failure("probe_not_prepared") from None
         raise Failure("changes_missing_probe_pending") from None
-    batches = [f for f in files if re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{64}\.zip", f["Name"])]
+    batches = [f for f in files if is_batch(f["Name"])]
     sha = receipt.get("sha")
     if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
         raise Failure("no_receipt")
@@ -396,6 +406,202 @@ def supervise(repo):
             if system("show", timer, "-p", "ActiveState", "--value") == "failed":
                 system("restart", timer)
         periodic("inventory", 600, audit_drive)
+        history()
+
+
+# Fixed actions only. The bot never supplies commands, filenames or destinations.
+ACTIONS = "toplyte-drive-actions"
+DAILY = "toplyte-drive-daily"
+UPGRADE = "6c35b4ec1e33a60b31f5b06db225ff3b9bce0d0fb42ecdf9a77940d998ee6c75"
+LOCAL = timezone(timedelta(hours=3))
+
+
+def task_units():
+    files = {}
+    for name, mode, timer in (
+        (ACTIONS, "actions", "OnBootSec=30s\nOnUnitInactiveSec=30s"),
+        (DAILY, "daily", "OnCalendar=*-*-* 00:30:00 UTC\nPersistent=true"),
+    ):
+        files[UNITS / (name + ".service")] = f"""[Unit]
+Description=Drive {mode}
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/toplyte-ops.py {mode}
+TimeoutStartSec=2h
+PrivateTmp=yes
+NoNewPrivileges=yes
+UMask=0077
+""".encode()
+        files[UNITS / (name + ".timer")] = f"""[Unit]
+Description=Drive {mode} scheduler
+[Timer]
+{timer}
+AccuracySec=3s
+[Install]
+WantedBy=timers.target
+""".encode()
+    return files
+
+
+def history():
+    path = STATE / "drive-history.json"
+    data = read(path)
+    inv = read(STATE / "inventory.json")
+    samples = data.get("samples", [])
+    if inv.get("at") and not inv.get("error"):
+        sample = [inv["at"], inv["size"], inv.get("free"), inv.get("total")]
+        if samples and local_day(samples[-1][0]) == local_day(sample[0]):
+            samples.pop()
+        samples.append(sample)
+    snapshots = data.get("snapshots", [])
+    full = read(STATE / "verified.json")
+    if (
+        full.get("slot") in ("A", "B")
+        and full.get("at")
+        and (not snapshots or snapshots[-1][0] != full["at"])
+    ):
+        snapshots.append([full["at"], full["slot"], full["total"]])
+    audits = data.get("audits", [])
+    if inv.get("attempt") and (not audits or audits[-1][0] != inv["attempt"]):
+        audits.append([inv["attempt"], not inv.get("error", False), inv.get("checked")])
+    store(path, dict(samples=samples[-31:], snapshots=snapshots[-30:], audits=audits[-10:]))
+
+
+def manual(kind):
+    flag = STATE / "outgoing" / ("request-" + kind)
+    try:
+        info = flag.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size:
+        return
+    path = STATE / (kind + ".json")
+    previous = read(path)
+    t = int(time.time())
+    flag.unlink()
+    if not 0 <= t - int(info.st_mtime) <= 600:
+        store(path, dict(attempt=previous.get("attempt", 0), at=t, state="failed"))
+        return
+    if t - previous.get("attempt", 0) < (1800 if kind == "snapshot" else 300):
+        return
+    result = dict(attempt=t, state="running")
+    store(path, result)
+    try:
+        if kind == "snapshot":
+            unit = "spy-archive-drive.service"
+            if system("show", unit, "-p", "ActiveState", "--value") not in ("inactive", "failed"):
+                result.update(state="busy")
+            else:
+                previous_at = read(STATE / "verified.json").get("at", 0)
+                cmd("/usr/bin/systemctl", "start", unit, timeout=5400)
+                if read(STATE / "verified.json").get("at", 0) < max(t, previous_at + 1):
+                    raise Failure("no_verification")
+                result.update(state="ok")
+        elif kind == "integrity":
+            inv = audit_drive()
+            result.update(state="ok", checked=inv["checked"])
+    except Exception:
+        result.update(state="failed")
+    store(path, dict(result, at=int(time.time())))
+
+
+def local_day(t):
+    return datetime.fromtimestamp(t, LOCAL).date()
+
+
+def file_hash(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def pack_day(remote, day, items, folder):
+    # Stage exact allowlisted names only. Never extract or parse incoming ZIPs.
+    names = sorted(item["Name"] for item in items)
+    if len(names) > 2000 or not all(is_batch(name) for name in names):
+        raise Failure("invalid_listing")
+    total = sum(item["Size"] for item in items)
+    if len(names) != len(set(names)) or any(not 0 < i["Size"] <= 64 * 1024**2 for i in items):
+        raise Failure("invalid_listing")
+    if total > 4 * 1024**3 or shutil.disk_usage(folder).free < 3 * total + 2**30:
+        raise Failure("local_space")
+    listing = folder / "names"
+    listing.write_text("\n".join(names) + "\n")
+    src = folder / "source"
+    src.mkdir()
+
+    def transfer(*args):
+        cmd(
+            "/usr/bin/rclone",
+            "--config",
+            CONFIG,
+            "--retries",
+            "2",
+            *args,
+            "--max-transfer",
+            str(total + 16 * 1024**2) + "B",
+            "--cutoff-mode",
+            "hard",
+            timeout=2100,
+        )
+
+    transfer(
+        "copy",
+        remote + "/Changes",
+        str(src),
+        "--files-from-raw",
+        str(listing),
+    )
+    out = folder / "day.zip"
+    with zipfile.ZipFile(out, "w") as z:
+        for name in names:
+            p = src / name
+            if not p.is_file() or file_hash(p) != name[17:-4]:
+                raise Failure("source_hash")
+            with p.open("rb") as f, z.open(zipfile.ZipInfo(name), "w") as dest:
+                shutil.copyfileobj(f, dest)
+    if names != sorted(i["Name"] for i in day_items(remote, day)):
+        raise Failure("listing_changed")
+    sha = file_hash(out)
+    dest = f"{remote}/Daily/{day}-{sha}.zip"
+    transfer("copyto", str(out), dest, "--immutable", "--checksum")
+    back = folder / "readback.zip"
+    transfer("copyto", dest, str(back))
+    if file_hash(back) != sha:
+        raise Failure("daily_hash")
+    # Only open our own byte-identical outer ZIP. Check each recovered member.
+    with zipfile.ZipFile(back) as z:
+        if z.namelist() != names:
+            raise Failure("daily_members")
+        for name in names:
+            with z.open(name) as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != name[17:-4]:
+                    raise Failure("daily_member_hash")
+    return out.stat().st_size
+
+
+def day_items(remote, day):
+    files = json.loads(rc("lsjson", remote + "/Changes", "--files-only", "--max-depth", "1"))
+    return [
+        i
+        for i in files
+        if is_batch(i["Name"])
+        and local_day(datetime.strptime(i["Name"][:16], "%Y%m%dT%H%M%S%z").timestamp()) == day
+    ]
+
+
+def daily():
+    day = local_day(time.time()) - timedelta(days=1)
+    remote = destination()
+    items = day_items(remote, day)
+    size = 0
+    if items:
+        quota = json.loads(rc("about", remote.split(":", 1)[0] + ":", "--json"))
+        if quota.get("free", 0) < sum(i["Size"] for i in items) + 2**30:
+            raise Failure("drive_space")
+        with tempfile.TemporaryDirectory(dir=PRIVATE) as tmp:
+            size = pack_day(remote, day, items, Path(tmp))
+    return dict(at=int(time.time()), count=len(items), size=size)
 
 
 def install(repo):
@@ -419,6 +625,7 @@ def install(repo):
     service = UNITS / "toplyte-spy.service.d"
     files = {
         service / "80-toplyte-health.conf": DROPIN.encode(),
+        **task_units(),
         BIN: Path(__file__).read_bytes(),
         UNITS / (TASK + ".service"): SERVICE.encode(),
         UNITS / (TASK + ".timer"): TIMER.encode(),
@@ -431,7 +638,7 @@ def install(repo):
         current = path.read_bytes()
         if path == UNITS / (TASK + ".timer") and current == OLD_TIMER.encode():
             continue
-        if path == BIN and hashlib.sha256(current).hexdigest() in (PREVIOUS, PRIOR_OPS):
+        if path == BIN and hashlib.sha256(current).hexdigest() in (PREVIOUS, PRIOR_OPS, UPGRADE):
             continue
         if path == service / "80-toplyte-health.conf" and current == OLD_DROPIN.encode():
             continue
@@ -448,6 +655,9 @@ def install(repo):
         system("disable", "--now", "toplyte-spy-update.timer")
     system("enable", "--now", TASK + ".timer")
     system("restart", TASK + ".timer")
+    for name in (ACTIONS, DAILY):
+        system("enable", "--now", name + ".timer")
+    atomic(STATE / "drive-tools.enabled", b"1")
     atomic(STATE / "ops.enabled", b"1")
     system("start", "--no-block", TASK + ".service")
     print("Monitoring active. Check /admin and /gdrive.")
@@ -499,6 +709,13 @@ if __name__ == "__main__":
             check()
         elif sys.argv[1:] == ["install"]:
             install(Path(__file__).resolve().parents[1])
+        elif sys.argv[1:] in (["actions"], ["daily"]):
+            if (STATE / "minute.enabled").exists() and (STATE / "hourly").exists():
+                if sys.argv[1] == "daily":
+                    periodic("daily", 0, daily)
+                else:
+                    manual("integrity")
+                    manual("snapshot")
         elif sys.argv[1:] == ["run"]:
             supervise(Path((PRIVATE / "repo").read_text()))
         else:
