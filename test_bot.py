@@ -482,7 +482,8 @@ def test_owner_export_format_and_scope(b):
     event(b, "deleted_business_messages", u=3, message_ids=[2])
     for fmt in ("TXT", "JSON"):
         msg(b, 3, "/admin")
-        click(b, 3, "📤 Export conversation")
+        click(b, 3, "More ›")
+        click(b, 3, "📤 Export")
         raw = b.out[-1][1]["reply_markup"]
         markup = json.loads(raw) if isinstance(raw, str) else raw
         click(b, 3, markup["inline_keyboard"][0][0]["text"])
@@ -504,7 +505,7 @@ def test_owner_export_format_and_scope(b):
     assert not any(method == "sendDocument" for method, _ in b.out)
 
 
-def click(b, u, label):
+def click(b, u, label, message_id=None):
     markup = b.out[-1][1]["reply_markup"]
     if isinstance(markup, dict) and "keyboard" in markup:
         assert label in [key["text"] for row in markup["keyboard"] for key in row]
@@ -517,7 +518,7 @@ def click(b, u, label):
             "callback_query": {
                 "id": "synthetic",
                 "from": {"id": u},
-                "message": {"chat": {"id": u, "type": "private"}},
+                "message": {"chat": {"id": u, "type": "private"}, "message_id": message_id},
                 "data": key,
             },
         }
@@ -648,7 +649,7 @@ def test_lifetime_admin(b):
     msg(b, 3, "/premium")
     assert "Free forever" in b.out[-1][1]["caption"]
     msg(b, 3, "/admin")
-    assert len(b.out[-1][1]["reply_markup"]["keyboard"]) == 10
+    assert len(b.out[-1][1]["reply_markup"]["inline_keyboard"]) == 4
 
 
 def test_mobile_cards(b):
@@ -1016,6 +1017,7 @@ def test_intro_video(b):
     upload_intro(b, 1)
     assert not b.val("select 1 from start_video")
     msg(b, 3, "/admin")
+    click(b, 3, "More ›")
     click(b, 3, "✏️ Design")
     click(b, 3, "🎬 Start video")
     upload_intro(b)
@@ -1029,6 +1031,7 @@ def test_intro_video(b):
     msg(b, 1, "/premium")
     assert b.out[-1][0] == "sendPhoto"
     msg(b, 3, "/admin")
+    click(b, 3, "More ›")
     click(b, 3, "✏️ Design")
     click(b, 3, "🎬 Start video")
     click(b, 3, "Restore photo")
@@ -1038,6 +1041,7 @@ def test_intro_video(b):
 
 def test_intro_cancel(b):
     msg(b, 3, "/admin")
+    click(b, 3, "More ›")
     click(b, 3, "✏️ Design")
     click(b, 3, "🎬 Start video")
     upload_intro(b)
@@ -1133,6 +1137,7 @@ def test_metadata_errors(b):
 
 def test_public_copy(b):
     msg(b, 3, "/admin")
+    click(b, 3, "More ›")
     click(b, 3, "✏️ Design")
     click(b, 3, "✏️ Texts")
     click(b, 3, "Русский")
@@ -1611,7 +1616,8 @@ def test_subscription_cycles(b):
 
 def test_team22(b):
     msg(b, 3, "/admin")
-    click(b, 3, "Team and trial")
+    click(b, 3, "More ›")
+    click(b, 3, "👤 Team")
     click(b, 3, "Add administrator")
     msg(b, 3, "2")
     click(b, 3, "Support")
@@ -1634,6 +1640,7 @@ def test_team22(b):
 
 def test_schedule22(b):
     msg(b, 3, "/admin")
+    click(b, 3, "More ›")
     click(b, 3, "📣 Campaigns")
     click(b, 3, "Create template")
     msg(b, 3, "Welcome")
@@ -1720,13 +1727,27 @@ def test_gold_invoice_cache(b):
     ]
 
 
-def test_bottom_keyboard(b, monkeypatch):
+def test_compact_admin_panel(b):
     b.q("update users set lang='ru' where u=3")
+    b.out.clear()
     msg(b, 3, "/admin")
+    assert b.out[-2][1]["reply_markup"] == {"remove_keyboard": True}
     kb = b.out[-1][1]["reply_markup"]
-    assert "inline_keyboard" not in kb and kb["is_persistent"] and kb["resize_keyboard"]
-    assert [len(row) for row in kb["keyboard"]] == [1, 2, 2, 2, 1, 1, 2, 2, 1, 1]
-    click(b, 3, "⌨ Скрыть панель")
+    assert "keyboard" not in kb
+    assert [len(row) for row in kb["inline_keyboard"]] == [2, 2, 2, 2]
+    click(b, 3, "Ещё ›", 45)
+    assert "Оформление" in str(b.out[-1])
+    click(b, 3, "‹ Назад", 45)
+    click(b, 3, "▴ Свернуть", 45)
+    assert "GOLD" not in str(b.out[-1])
+    assert len(b.out[-1][1]["reply_markup"]["inline_keyboard"]) == 1
+    click(b, 3, "▾ Открыть панель", 45)
+    assert "Пользователи" in str(b.out[-1])
+    edits = [kw["message_id"] for method, kw in b.out if method == "editMessageText"]
+    assert edits == [45, 45, 45, 45]
+    msg(b, 3, "/admin")
+    assert sum(kw.get("reply_markup", {}).get("remove_keyboard", False) for _, kw in b.out) == 1
+    msg(b, 3, "⌨ Скрыть панель")
     assert b.out[-1][1]["reply_markup"] == {"remove_keyboard": True}
     msg(b, 1, "/admin")
     assert "Подарить GOLD" not in str(b.out[-1])

@@ -328,44 +328,39 @@ class Admin(UI):
             return self.manage("preview", "referral", f"{a[1]}/{s}/{a[0]}")
         return self.say("Проверьте значение и начните заново.|Check the value and try again.")
 
-    def admin_rows(self, role):
-        rows = [[("💬 Поддержка|💬 Support", ["admin", "tickets"])]]
-        if role == "owner":
-            rows = [
-                [("🎁 Подарить GOLD|🎁 Gift GOLD", ["admin", "gift"])],
-                [
-                    ("👥 Пользователи|👥 Users", ["admin", "section", "people"]),
-                    ("⭐ Тарифы|⭐ Plans", ["admin", "section", "sales"]),
-                ],
-                [
-                    ("💬 Поддержка|💬 Support", ["admin", "tickets"]),
-                    ("📣 Рассылки|📣 Campaigns", ["admin", "scheduled"]),
-                ],
+    def admin_rows(self, role, more=False):
+        support = ("💬 Поддержка|💬 Support", ["admin", "tickets"])
+        campaigns = ("📣 Рассылки|📣 Campaigns", ["admin", "scheduled"])
+        reports = ("📊 Отчёты|📊 Reports", ["admin", "reports"])
+        collapse = ("▴ Свернуть|▴ Collapse", ["admin", "collapse"])
+        if role != "owner":
+            rows = [[support]]
+            if role == "manager":
+                rows.append([reports, campaigns])
+            return rows + [[collapse]]
+        if more:
+            return [
+                [campaigns, reports],
                 [
                     ("✏️ Оформление|✏️ Design", ["admin", "design"]),
-                    ("📊 Отчёты|📊 Reports", ["admin", "reports"]),
-                ],
-                [("Команда и пробный период|Team and trial", ["admin", "team"])],
-                [("📤 Экспорт переписки|📤 Export conversation", ["export"])],
-                [
-                    ("🌐 Google Диск|🌐 Google Drive", ["gdrive"]),
                     ("🔔 Слова|🔔 Keywords", ["keywords"]),
                 ],
-                [
-                    ("🗄 Хранилище|🗄 Storage", ["storage"]),
-                    ("💾 Бэкап|💾 Backup", ["backup"]),
-                ],
-                [("⚙ Система|⚙ System", ["admin", "health"])],
+                [("👤 Команда|👤 Team", ["admin", "team"]), ("📤 Экспорт|📤 Export", ["export"])],
+                [("🗄 Хранилище|🗄 Storage", ["storage"]), ("💾 Бэкап|💾 Backup", ["backup"])],
+                [("‹ Назад|‹ Back", ["admin"]), collapse],
             ]
-        elif role == "manager":
-            rows.append(
-                [
-                    ("📊 Отчёты|📊 Reports", ["admin", "reports"]),
-                    ("📣 Рассылки|📣 Campaigns", ["admin", "scheduled"]),
-                ]
-            )
-        rows.append([("⌨ Скрыть панель|⌨ Hide panel", ["hide_panel"])])
-        return rows
+        return [
+            [
+                ("👥 Пользователи|👥 Users", ["admin", "section", "people"]),
+                ("⭐ Тарифы|⭐ Plans", ["admin", "section", "sales"]),
+            ],
+            [support, ("🎁 Подарить GOLD|🎁 Gift GOLD", ["admin", "gift"])],
+            [
+                ("🌐 Google Диск|🌐 Google Drive", ["gdrive"]),
+                ("⚙ Система|⚙ System", ["admin", "health"]),
+            ],
+            [("Ещё ›|More ›", ["admin", "more"]), collapse],
+        ]
 
     def gdrive_backfill(self, limit=1000):
         added, _ = self._drive_page(0, limit)
@@ -609,24 +604,55 @@ class Admin(UI):
             heading=True,
         )
 
-    def admin_keyboard(self, title, role):
-        keyboard = [[{"text": self.tr(label)} for label, _ in row] for row in self.admin_rows(role)]
-        return self.send(
-            "sendMessage",
-            chat_id=self.u,
-            text=title,
-            reply_markup=dict(
-                keyboard=keyboard, resize_keyboard=True, is_persistent=True, one_time_keyboard=False
-            ),
+    def admin_keyboard(self, title, role, more=False):
+        # Telegram cannot remove a reply keyboard and attach inline buttons in
+        # the same request. Retire the old keyboard once, not on every Back.
+        if not self.edit_id and self.val(
+            """insert into audit(u,t,kind,detail) select %s,%s,'inline_panel',%s
+            where not exists(select 1 from audit where u=%s and kind='inline_panel') returning u""",
+            self.u,
+            now(),
+            enc([]),
+            self.u,
+        ):
+            self.send(
+                "sendMessage",
+                chat_id=self.u,
+                text=self.tr(
+                    "Меню теперь под сообщением. Открыть снова — /admin.|Controls are now below the message. Reopen with /admin."
+                ),
+                reply_markup={"remove_keyboard": True},
+                disable_notification=True,
+            )
+        rows = self.admin_rows(role, more)
+        return self.say(
+            title,
+            [button for row in rows for button in row],
+            grid=[len(row) for row in rows],
+            root=True,
+            raw=True,
+            heading=True,
         )
 
     def admin_key(self, text):
-        if self.role == "owner" and text in ("👥 Аудитория", "👥 Audience"):
-            return ["admin", "section", "people"]
-        for row in self.admin_rows(self.role):
-            for label, action in row:
-                if text in label.split("|"):
-                    return action
+        # Old Telegram clients may still send labels from the reply keyboard.
+        if text in ("⌨ Скрыть панель", "⌨ Hide panel"):
+            return ["hide_panel"]
+        if not self.role:
+            return
+        if self.role == "owner":
+            if text in ("👥 Аудитория", "👥 Audience"):
+                return ["admin", "section", "people"]
+            if text in ("Команда и пробный период", "Team and trial"):
+                return ["admin", "team"]
+            if text in ("📤 Экспорт переписки", "📤 Export conversation"):
+                return ["export"]
+        pages = (False, True) if self.role == "owner" else (False,)
+        for more in pages:
+            for row in self.admin_rows(self.role, more)[:-1]:
+                for label, action in row:
+                    if text in label.split("|"):
+                        return action
 
     def panel(self, mode="", *a):
         owner = self.permanent(self.u)
@@ -634,6 +660,17 @@ class Admin(UI):
         if not role:
             return self.show("stale")
         self.back = ["admin"]
+        if mode == "collapse":
+            return self.say(
+                "Toplyte · Управление|Toplyte · Dashboard",
+                [("▾ Открыть панель|▾ Open panel", ["admin"])],
+                root=True,
+                heading=True,
+            )
+        if mode == "more" and owner:
+            return self.admin_keyboard(
+                self.tr("Toplyte · Инструменты|Toplyte · Tools"), role, more=True
+            )
         if mode == "trial" and owner:
             return self.ask(
                 "trial_days",
@@ -1514,20 +1551,13 @@ class Admin(UI):
                 heading=True,
             )
         if not mode:
-            self.back = ["home"]
             n = self.val("select count(*) from users")
             connected = self.val("select count(*) from links where active")
             tickets = self.val("select count(*) from tickets where not closed")
-            title = self.tr(
-                "Toplyte  ·  Управление\n♾  Бесплатно и бессрочно\n\n|Toplyte  ·  Dashboard\n♾  Free forever\n\n"
-            )
-            title += (
-                self.tr("Пользователи   |Users   ")
-                + str(n)
-                + self.tr("\nПодключены   |\nConnected   ")
-                + str(connected)
-                + self.tr("\nОткрытые обращения   |\nOpen tickets   ")
-                + str(tickets)
+            title = self.tr("Toplyte · Управление|Toplyte · Dashboard")
+            title += self.tr(
+                f"\n\nПодключено: {connected} из {n} · Обращений: {tickets}"
+                f"|\n\nConnected: {connected} of {n} · Tickets: {tickets}"
             )
             if self.pay_send is None:
                 title += self.tr("\n🔴 GOLD · нет связи с кошельком|\n🔴 GOLD · wallet offline")
