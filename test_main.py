@@ -118,6 +118,52 @@ def test_expired_trial_not_reissued_for_new_connection_id(b):
     )
     assert b.link(1) == "new-connection"
     assert b.user(1)["trial"] == trial and b.end(1) == end < now()
+    assert not b.allowed(1)
+    assert b.val("select count(*) from grants where u=1") == 1
+    for page in ("profile", "guide"):
+        b.show(page)
+        assert "пробный период использован" in b.out[-1][1]["text"]
+
+
+def test_trial_missing_marker_preserves_original_grant(b):
+    from core import date
+    from test_bot import link, msg
+
+    setup(b)
+    started = now()
+    link(b, on=False)
+    b.clock[0] += 10 * D
+    b.q("update users set trial=null,sponsor=2 where u=1")
+    b.q("update referral set days=3,cap=5,trigger_name='connect'")
+    b.q("update bot_preferences set trial_days=30")
+    msg(b, 1, "/start")
+    assert "GOLD бесплатно" not in str(b.out[-1])
+    link(b)
+    assert b.user(1)["trial"] == started
+    assert b.end(1) == started + 3 * D and not b.allowed(1)
+    assert not b.end(2)
+    b.grant(1, "gift:private", 7)
+    link(b, on=False)
+    link(b)
+    assert b.end(1) == now() + 7 * D
+    b.context(3)
+    b.wizard("search", "1")
+    card = b.out[-1][1]["text"]
+    assert "Trial granted · " + date(started) + " · 3 days" in card
+    assert "Gift · " + date(now()) in card and "private" not in card
+
+
+def test_reconnect_when_trial_was_disabled(b):
+    from test_bot import link
+
+    b.q("update bot_preferences set trial_days=0")
+    setup(b)
+    link(b, on=False)
+    b.q("update bot_preferences set trial_days=7")
+    b.clock[0] += D
+    link(b)
+    assert not b.end(1) and not b.allowed(1)
+    assert not b.trial_grant(1)
 
 
 def test_wallet_reads_effective_uid(monkeypatch):

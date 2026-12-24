@@ -470,6 +470,10 @@ class Store:
         ):
             self.grant(s, "ref" + str(u), cfg["days"])
 
+    def trial_grant(self, u):
+        # The connection ID may change; even expired grants belong to the account.
+        return self.one("select t,d from grants where id=%s and u=%s", f"trial{u}", u)
+
     def connect(self, x):
         u = x["user"]["id"]
         c = x["id"]
@@ -513,10 +517,17 @@ class Store:
                 POL,
                 now(),
             )
-        if x["is_enabled"] and self.agreed(u) and not self.user(u)["blocked"]:
-            if self.val(
-                "update users set trial=%s where u=%s and trial is null returning u", now(), u
-            ):
+        account = self.user(u)
+        if x["is_enabled"] and self.agreed(u) and not account["blocked"]:
+            # A legacy account can have a grant but no first-connection marker.
+            # Restore its original timestamp, never restart the clock or reward a sponsor.
+            previous = self.trial_grant(u) if account["trial"] is None else None
+            first = self.val(
+                "update users set trial=%s where u=%s and trial is null returning u",
+                previous["t"] if previous else now(),
+                u,
+            )
+            if first and not previous:
                 if not self.permanent(u):
                     duration = self.val("select trial_days from bot_preferences")
                     if duration:
