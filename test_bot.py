@@ -325,7 +325,7 @@ def test_admin(b):
     assert any(k == "sendPhoto" for k, v in b.out)
 
 
-def test_queued_archive_notification_is_discarded(b):
+def test_mismatched_archive_notification_is_discarded(b):
     setup(b)
     event(b)
     event_id = b.val("select id from events limit 1")
@@ -354,6 +354,10 @@ def test_out_of_order(b):
     event(b, "deleted_business_messages", message_ids=[1])
     event(b)
     assert b.val("select count(*) from events where k='del'") == 1
+    b.out.clear()
+    b.clock[0] += 3
+    assert b.work() and not b.work()
+    assert "Альфа" in b.out[-1][1]["text"]
 
 
 def test_old_button(b):
@@ -808,7 +812,7 @@ def test_voice_delivery(b):
     assert len(voices) == 3
     assert sum("files" in kw for kw in voices) == 2
     assert dict(chat_id=1, voice="voice_sample", protect_content=True) in voices
-    assert "Голосовое сообщение" not in str(b.out)
+    assert "Голосовое сообщение" in str(b.out)
     saved = [kw for kw in voices if "files" in kw]
     assert all(kw["files"]["voice"][2] == "audio/ogg" for kw in saved)
     # Manual resend from history still works after the automatic delivery.
@@ -1319,7 +1323,7 @@ def test_gold_price(b):
     assert b.val("select stars from plans where days=30 and active") == 150
 
 
-def test_group_changes_are_archived_without_notifications(b):
+def test_group_deletion_delivers_both_copies_once(b):
     setup(b)
     event(b, text="Первый", m=1)
     event(b, text="Второй", m=2)
@@ -1329,7 +1333,8 @@ def test_group_changes_are_archived_without_notifications(b):
         b.clock[0] += 3
         while b.work():
             pass
-    assert not b.out
+    text = " ".join(kw.get("text", "") for _, kw in b.out)
+    assert text.count("Первый") == text.count("Второй") == 1
     assert b.val("select count(*) from events") == 4
 
 
@@ -1651,7 +1656,7 @@ def test_schedule22(b):
     assert b.val("select max(due) from planned") == now() + D - 1
 
 
-def test_diff_changes_are_archived_without_notifications(b):
+def test_group_deletion_uses_one_card(b):
     from archive import highlight
 
     assert highlight("В семь?", "В восемь?") == ("В <s>семь</s>?", "В <b>восемь</b>?")
@@ -1663,7 +1668,7 @@ def test_diff_changes_are_archived_without_notifications(b):
     b.out.clear()
     while b.work():
         pass
-    assert not b.out
+    assert len(b.out) == 1 and b.out[0][1]["text"].count("<blockquote>") == 2
     assert b.val("select count(*) from events") == 4
 
 
@@ -1791,3 +1796,30 @@ def test_removed_commands_are_unavailable(b):
     for cmd in removed:
         msg(b, 1, "/" + cmd)
         assert "Недоступно" in str(b.out[-1]) or "Unavailable" in str(b.out[-1])
+
+
+def test_change_notices_ignore_own_messages_and_disconnected_links(b):
+    setup(b)
+    owner_msg(b, 1)
+    event(b, "edited_business_message", text="Мой текст", edit_date=now(), **{"from": {"id": 1}})
+    event(b, "deleted_business_messages", message_ids=[1])
+    assert not b.val("select count(*) from jobs where c='1'")
+    event(b, m=2)
+    event(b, "deleted_business_messages", message_ids=[2])
+    assert b.val("select count(*) from jobs where c='1'") == 1
+    link(b, on=False)
+    b.out.clear()
+    b.clock[0] += 5
+    while b.work():
+        pass
+    assert "Альфа" not in str(b.out)
+
+
+def test_change_notice_rechecks_access_at_delivery(b):
+    setup(b)
+    event(b, text="private original")
+    event(b, "edited_business_message", text="private revision", edit_date=now())
+    b.clock[0] += 4 * D
+    b.out.clear()
+    assert b.work()
+    assert "GOLD" in str(b.out) and "private" not in str(b.out)

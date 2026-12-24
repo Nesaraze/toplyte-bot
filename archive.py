@@ -308,6 +308,16 @@ class Archive(Store):
 
     def notify(self, ids, missing, k, group=None):
         rows = [m for i in ids if (m := self.event(i))]
+        if self.delivery_link:
+            if k not in ("edit", "del") or not self.agreed(self.u):
+                return
+            rows = [
+                m
+                for m in rows
+                if m["c"] == self.delivery_link and m["author"] == m["p"] and m["k"] == k
+            ]
+            if not rows:
+                return
         if not rows:
             return self.say(
                 self.label(k) + self.tr(" · копия недоступна| · copy unavailable"),

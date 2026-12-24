@@ -719,13 +719,10 @@ class Bot(Admin):
                 if (
                     not r["muted"]
                     and (not r["blocked"] or a[0] == "answer")
+                    and (a[0] != "notify" or j["c"])
                     and (not j["c"] or self.link(u) == j["c"])
                 ):
-                    if a[0] == "notify":
-                        # Archive change notifications are disabled, including
-                        # jobs queued before this change was deployed.
-                        ok = True
-                    elif a[0] == "news_delivery":
+                    if a[0] == "news_delivery":
                         item = self.one(
                             "select body,creator from planned where id=%s and active", a[1]
                         )

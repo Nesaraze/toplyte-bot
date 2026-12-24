@@ -814,6 +814,7 @@ class Store:
         if k == "new" and self.reply_probe(u, c, x):
             return
         active = self.permanent(u) or now() < self.end(u)
+        notices = []
         delete = k == "del"
         for m in x["message_ids"] if delete else [x["message_id"]]:
             msg = self.one("select * from msgs where u=%s and c=%s and p=%s and m=%s", u, c, p, m)
@@ -913,6 +914,8 @@ class Store:
             from drive_delta import enqueue
 
             enqueue(self, e, blob)
+            if e and k in ("edit", "del") and msg["author"] == p:
+                notices.append(e)
             if e and k == "new":
                 self.drive_enqueue(msg, ts, body, blob, e)
                 self.keyword_scan(msg, body)
@@ -938,8 +941,10 @@ class Store:
                         late["upd"],
                     )
                     enqueue(self, late_id, None)
-                    if late_id and media and msg["author"] == p:
-                        self.job(u, ["deliver_media", late_id], c, delay=2)
+                    if late_id and msg["author"] == p:
+                        self.job(u, ["notify", [late_id], 0, "del"], c, delay=2)
+                        if media and active:
+                            self.job(u, ["deliver_media", late_id], c, delay=3)
             if (
                 e
                 and k == "del"
@@ -953,6 +958,11 @@ class Store:
             if e and k == "new" and author == u:
                 # The owner answered without opening the view-once copy: bring it in.
                 self.pending_media(u, c, p, x["date"])
+
+        # Bind every notice to the original connection. Keep deletion batches
+        # within the card renderer limit and queue only newly inserted events.
+        for start in range(0, len(notices), 12):
+            self.job(u, ["notify", notices[start : start + 12], 0, k], c, delay=1)
 
     def has_subscription(self, u):
         return bool(

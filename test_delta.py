@@ -246,3 +246,21 @@ def test_rejected_upload_does_not_ack(b, spool, monkeypatch):
     assert not delta.receipt() and not minute.OVERRIDE.exists()
     assert not delta.acknowledge(b)
     assert b.val("select count(*) from drive_delta") == 1
+
+
+def test_drive_pending_does_not_delay_notifications(b, spool):
+    setup(b)
+    event(b, text="Первое")
+    event(b, "edited_business_message", text="Второе", edit_date=now())
+    event(b, "deleted_business_messages", message_ids=[1])
+    b.clock[0] += 3
+    b.out.clear()
+    while b.work():
+        pass
+    assert b.val("select count(*) from drive_delta") == 3
+    assert len(b.out) == 2
+    edit, deleted = [
+        kw["text"] for method, kw in b.out if method == "sendMessage" and kw["chat_id"] == 1
+    ]
+    assert all(part in edit for part in ("Было", "Первое", "Стало", "Второе"))
+    assert "удалил" in deleted and "Второе" in deleted and "Первое" not in deleted
