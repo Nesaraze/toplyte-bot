@@ -170,6 +170,10 @@ def upload():
     if (ROOT / "hourly").exists() and ack.exists() and json.loads(checked(ack))["sha"] == sha:
         return
     folder = destination()
+    probe = not (ROOT / "hourly").exists()
+    if probe and not ack.exists():
+        # Bootstrap only after verifying LATEST. Never manufacture a receipt.
+        rclone("mkdir", folder)
     # Keep new files sortable without deriving filenames from chat contents.
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(info.st_mtime))
     remote = f"{folder}/{stamp}-{sha}.zip"
@@ -182,7 +186,6 @@ def upload():
     # Never acknowledge a transfer until Drive returns the original bytes.
     if rclone("cat", remote, "--count", str(len(data) + 1)) != data:
         raise ValueError("ZIP read-back failed")
-    probe = not (ROOT / "hourly").exists()
     if probe:
         hourly()
     write(
@@ -194,7 +197,10 @@ def upload():
     (ROOT / "minute.error").unlink(missing_ok=True)
 
 
-PREVIOUS = "f213edb2e27279499250be6a4e61f7188ebffee36d232410aba243093b78ea43"
+PREVIOUS = {
+    "f213edb2e27279499250be6a4e61f7188ebffee36d232410aba243093b78ea43",
+    "e2a0a67475f20d51d63a79b110e07c0be882e39d32ab6f00e9ddfc9449470ca4",
+}
 
 
 def setup(rollback=False):
@@ -243,7 +249,7 @@ def setup(rollback=False):
             continue
         existing = checked(path)
         if existing != data and not (
-            path == HELPER and hashlib.sha256(existing).hexdigest() == PREVIOUS
+            path == HELPER and hashlib.sha256(existing).hexdigest() in PREVIOUS
         ):
             raise ValueError(f"Refusing to overwrite {path}")
     spool = ROOT / "outgoing"
@@ -285,5 +291,6 @@ if __name__ == "__main__":
     except Exception as exc:
         if action == "upload":
             write(ROOT / "minute.error", b"1")
-            raise SystemExit(f"Minute upload failed: {type(exc).__name__}") from None
+            reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            raise SystemExit(f"Minute upload failed: {reason}") from None
         raise SystemExit(f"Installation stopped: {exc}") from None

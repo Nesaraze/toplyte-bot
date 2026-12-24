@@ -20,6 +20,7 @@ RUNTIME = Path("/run/toplyte-spy")
 UNITS = Path("/etc/systemd/system")
 BOT = "toplyte-spy.service"
 TASK = "toplyte-ops"
+PREVIOUS = "ceea4548be236dccadbe0243b2a86022d1b8f160b9c711791ee95c8b3c5c3f15"
 BIN = Path("/usr/local/sbin/toplyte-ops.py")
 CONFIG = Path("/etc/shop-bot-rclone.conf")
 ENV = Path("/etc/toplyte-spy/bot.env")
@@ -44,12 +45,20 @@ AccuracySec=10s
 [Install]
 WantedBy=timers.target
 """
-DROPIN = """[Service]
+OLD_DROPIN = """[Service]
 RuntimeDirectory=toplyte-spy
 RuntimeDirectoryMode=0750
 Restart=always
 RestartSec=10s
 """
+
+
+# Allow the producer to write only its own spool under ProtectSystem=strict.
+DROPIN = OLD_DROPIN + "ReadWritePaths=-/var/lib/spy-drive-status/outgoing\n"
+
+
+class Failure(RuntimeError):
+    """Only static labels and numeric codes may reach status files or logs."""
 
 
 def atomic(path, content, mode=0o640):
@@ -82,7 +91,14 @@ def cmd(*args, timeout=60, cwd=None):
         args, cwd=cwd, timeout=timeout, capture_output=True, stdin=subprocess.DEVNULL
     )
     if result.returncode:
-        raise RuntimeError(f"{Path(args[0]).name}: exit {result.returncode}")
+        stage = Path(args[0]).name
+        if stage == "rclone":
+            stage += "_" + args[5]
+            if args[5] == "cat":
+                stage += "_latest" if args[6].endswith("/LATEST.json") else "_zip"
+        elif stage == "git":
+            stage += "_" + args[1]
+        raise Failure(f"{stage}_{result.returncode}")
     return result.stdout
 
 
@@ -101,21 +117,31 @@ def audit_drive():
         raise ValueError("Invalid archive destination")
     latest = rc("cat", remote + "/LATEST.json", "--count", "65536")
     if hashlib.sha256(latest).hexdigest() != expected.split()[0]:
-        raise ValueError("Snapshot changed or unavailable")
+        raise Failure("latest_mismatch")
     folder = remote + "/Changes"
     receipt = read(STATE / "minute.json")
-    files = json.loads(rc("lsjson", folder, "--files-only", "--max-depth", "1"))
+    try:
+        files = json.loads(rc("lsjson", folder, "--files-only", "--max-depth", "1"))
+    except Failure as exc:
+        if str(exc) != "rclone_lsjson_3":
+            raise
+        if receipt or (STATE / "hourly").exists():
+            raise Failure("changes_missing_after_upload") from None
+        if not (STATE / "outgoing/pending.zip").exists():
+            raise Failure("probe_not_prepared") from None
+        raise Failure("changes_missing_probe_pending") from None
     batches = [f for f in files if re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{64}\.zip", f["Name"])]
     sha = receipt.get("sha")
     if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha):
-        raise ValueError("No receipt")
+        raise Failure("no_receipt")
     matches = [f for f in batches if f["Name"].endswith("-" + sha + ".zip")]
     if len(matches) != 1 or not 0 < matches[0]["Size"] <= 64 * 1024**2:
-        raise ValueError("No unique matching package")
+        raise Failure("zip_not_unique_or_missing")
     data = rc("cat", folder + "/" + matches[0]["Name"], "--count", str(matches[0]["Size"] + 1))
     if hashlib.sha256(data).hexdigest() != sha:
-        raise ValueError("Read-back mismatch")
+        raise Failure("zip_hash_mismatch")
     result = dict(
+        probe=receipt.get("probe", "unknown"),
         at=int(time.time()),
         checked=receipt["at"],
         count=len(batches),
@@ -167,33 +193,47 @@ def restart():
     return False
 
 
-# Isolated interpreter in the transient unprivileged unit. No shell expansion,
-# no secrets on the command line. Reject unsupported URI options, never ignore them.
+# Run in the unprivileged transient unit. Let the system PostgreSQL client
+# parse both URI and keyword DSNs, including escaped values and Unix sockets.
+# libpq-fe.h: PQconninfoOption exposes the actual PG* variable for each option.
 DUMP = """
+import ctypes as ct
 import os
-from urllib.parse import urlsplit, unquote, parse_qsl
-url = urlsplit(os.environ['DATABASE_URL'])
-if url.scheme not in ('postgres', 'postgresql') or not url.path[1:] or url.fragment:
-    raise ValueError('Expected PostgreSQL URI')
-env = {'PATH':'/usr/bin:/bin', 'PGDATABASE':unquote(url.path[1:])}
-for k,v in dict(host=url.hostname, port=url.port, user=url.username, password=url.password).items():
-    if v is not None:
-        env['PG'+k.upper()] = unquote(str(v))
-for k,v in parse_qsl(url.query, strict_parsing=True):
-    if k not in ('sslmode','host','port','sslrootcert','sslcert','sslkey','connect_timeout'):
-        raise ValueError('Unsupported option')
-    env['PG'+k.upper()] = v
-os.execve('/usr/bin/pg_dump', ['pg_dump','-w','-Fc','--no-owner'], env)
+class Option(ct.Structure):
+    _fields_ = [(k, ct.c_char_p) for k in ('keyword','envvar','compiled','val','label','dispchar')] + [('dispsize', ct.c_int)]
+pq = ct.CDLL('libpq.so.5')
+pq.PQconninfoParse.argtypes = [ct.c_char_p, ct.POINTER(ct.c_char_p)]
+pq.PQconninfoParse.restype = ct.POINTER(Option)
+pq.PQconninfoFree.argtypes = [ct.POINTER(Option)]
+pq.PQconninfoFree.restype = None
+options = pq.PQconninfoParse(os.environb.get(b'DATABASE_URL', b''), None)
+if not options:
+    raise SystemExit(64)
+env = {'PATH':'/usr/bin:/bin'}
+try:
+    for item in options:
+        if not item.keyword:
+            break
+        if item.val is None:
+            continue
+        if not item.envvar or not item.envvar.startswith(b'PG'):
+            raise SystemExit(65)
+        env[item.envvar.decode('ascii')] = os.fsdecode(item.val)
+finally:
+    pq.PQconninfoFree(options)
+if not env.get('PGDATABASE'):
+    raise SystemExit(66)
+os.execve('/usr/bin/pg_dump', ['/usr/bin/pg_dump','-w','-Fc','--no-owner'], env)
 """
 
 
-def backup():
+def backup(test=False):
     # Run PostgreSQL client as the same unprivileged user, not as root. systemd
     # reads the existing EnvironmentFile; no database URI appears in argv.
     if shutil.disk_usage(PRIVATE).free < 2**30:
-        raise RuntimeError("Insufficient backup space")
+        raise Failure("backup_space")
     target = PRIVATE / f"database-{int(time.time())}.dump"
-    temp = target.with_suffix(".partial")
+    temp = target.with_suffix(f".{os.getpid()}.partial")
     try:
         with temp.open("xb") as stream:
             os.fchmod(stream.fileno(), 0o600)
@@ -220,9 +260,16 @@ def backup():
             stream.flush()
             os.fsync(stream.fileno())
         cmd("/usr/bin/pg_restore", "--list", temp)
+        if test:
+            return
         temp.replace(target)
         for old in sorted(PRIVATE.glob("database-*.dump"))[:-3]:
             old.unlink()
+    except subprocess.CalledProcessError as exc:
+        reason = {64: "invalid_dsn", 65: "unsupported_dsn_option", 66: "missing_dbname"}.get(
+            exc.returncode, f"pg_dump_unit_{exc.returncode}"
+        )
+        raise Failure(reason) from None
     finally:
         temp.unlink(missing_ok=True)
 
@@ -299,8 +346,9 @@ def periodic(name, seconds, action):
     try:
         data = action()
     except Exception as exc:
-        print(name, type(exc).__name__, flush=True)
-        data = dict(last, error=True)
+        reason = str(exc) if isinstance(exc, Failure) else type(exc).__name__
+        print(name, reason, flush=True)
+        data = dict(last, error=True, reason=reason)
     store(path, dict(data, attempt=now))
 
 
@@ -359,7 +407,16 @@ def install(repo):
         UNITS / (TASK + ".timer"): TIMER.encode(),
     }
     for path, data in files.items():
-        if path.is_symlink() or (path.exists() and path.read_bytes() != data):
+        if path.is_symlink():
+            raise ValueError(f"Existing configuration differs: {path}")
+        if not path.exists():
+            continue
+        current = path.read_bytes()
+        if path == BIN and hashlib.sha256(current).hexdigest() == PREVIOUS:
+            continue
+        if path == service / "80-toplyte-health.conf" and current == OLD_DROPIN.encode():
+            continue
+        if current != data:
             raise ValueError(f"Existing configuration differs: {path}")
     service.mkdir(exist_ok=True)
     atomic(PRIVATE / "repo", str(repo).encode(), 0o600)
@@ -376,16 +433,55 @@ def install(repo):
     print("Monitoring active. Check /admin and /gdrive.")
 
 
+def check():
+    print("Checking PostgreSQL dump and catalog...", flush=True)
+    try:
+        backup(test=True)
+    except Exception as exc:
+        print(
+            "PostgreSQL FAILED:",
+            str(exc) if isinstance(exc, Failure) else type(exc).__name__,
+        )
+        failed = True
+    else:
+        print("PostgreSQL OK", flush=True)
+        failed = False
+    print("Checking Drive...", flush=True)
+    periodic("inventory", 0, audit_drive)
+    result = read(STATE / "inventory.json")
+    if result.get("error") or not result.get("checked"):
+        print(
+            "Drive not verified; pending:",
+            (STATE / "outgoing/pending.zip").exists(),
+            "upload error:",
+            (STATE / "minute.error").exists(),
+            "hourly:",
+            (STATE / "hourly").exists(),
+        )
+        failed = True
+    else:
+        print(
+            "Drive SHA-256 OK; ZIP:",
+            result["count"],
+            "probe:",
+            result["probe"],
+        )
+    if failed:
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
     try:
         if os.geteuid() != 0:
             raise ValueError("Run as root")
         PRIVATE.mkdir(exist_ok=True, mode=0o700)
-        if sys.argv[1:] == ["install"]:
+        if sys.argv[1:] == ["check"]:
+            check()
+        elif sys.argv[1:] == ["install"]:
             install(Path(__file__).resolve().parents[1])
         elif sys.argv[1:] == ["run"]:
             supervise(Path((PRIVATE / "repo").read_text()))
         else:
-            raise ValueError("Expected install or run")
+            raise ValueError("Expected install, check or run")
     except Exception as exc:
         raise SystemExit(f"Supervisor: {exc}") from None

@@ -55,6 +55,10 @@ def read(name):
                     result[k] = v
                 elif k == "state" and isinstance(v, str) and v in STATES:
                     result[k] = v
+                elif (
+                    k == "reason" and isinstance(v, str) and re.fullmatch("[a-zA-Z0-9_-]{1,48}", v)
+                ):
+                    result[k] = v
                 elif k == "rev" and isinstance(v, str) and re.fullmatch("[a-f0-9]{8}", v):
                     result[k] = v
             return result
@@ -78,6 +82,19 @@ def inventory(tr):
     lines = []
     if d.get("error") or now() - d.get("at", 0) > 7200:
         lines.append(tr("⚠️ Проверка Drive неактуальна|⚠️ Drive audit overdue or failed"))
+        if d.get("reason"):
+            lines.append(
+                tr(
+                    {
+                        "probe_not_prepared": "Нет пробного ZIP|Probe not prepared",
+                        "changes_missing_probe_pending": "Нет Changes · ожидается загрузка пробы|Changes missing · probe pending",
+                        "changes_missing_after_upload": "Не найдена Changes после загрузки|Changes not found after upload",
+                        "no_receipt": "Нет подтверждения ZIP|No ZIP receipt",
+                        "zip_hash_mismatch": "Не совпадает SHA-256|SHA-256 mismatch",
+                        "zip_not_unique_or_missing": "ZIP не найден или дублируется|Missing or duplicate ZIP",
+                    }.get(d["reason"], d["reason"])
+                )
+            )
     if "count" in d:
         lines.append(
             f"ZIP · {d['count']} · {d.get('size', 0) / 2**20:.1f} MiB · {stamp(d.get('at'))}"
@@ -129,6 +146,8 @@ def dashboard(bot, detailed=False):
             lines.append(inventory(tr))
     lines.append(tr("Обновления|Updates") + " · " + tr(STATES[state]) + " " + d.get("rev", ""))
     if detailed:
+        if d.get("error") and d.get("reason"):
+            lines.append(d["reason"])
         lines.append(tr("Проверка|Check") + " · " + stamp(d.get("attempt")))
         rec = read("recovery")
         if rec:

@@ -120,13 +120,13 @@ def test_verified_handoff(b, spool, monkeypatch):
     minute.upload()
     assert minute.OVERRIDE.read_bytes() == minute.HOURLY
     minute.upload()
-    assert calls == ["cat", "copyto", "cat"]
+    assert calls == ["cat", "mkdir", "copyto", "cat"]
     delta.prepare(b)
     assert not delta.PENDING.exists()
     event(b)
     delta.prepare(b)
     minute.upload()
-    assert calls == ["cat", "copyto", "cat", "copyto", "cat"]
+    assert calls == ["cat", "mkdir", "copyto", "cat", "copyto", "cat"]
     assert delta.receipt()["verified"] and not delta.receipt()["probe"]
     delta.prepare(b)
     assert not delta.PENDING.exists()
