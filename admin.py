@@ -9,7 +9,7 @@ import psutil
 from PIL import Image, ImageDraw, ImageFont
 
 import monitoring
-from core import APIError, D, date, dec, enc, media_dir, now, token
+from core import LOCAL, APIError, D, date, day_start, dec, enc, media_dir, now, token
 from ui import MENU, UI
 
 FORMS = {
@@ -136,14 +136,14 @@ CHOICES = {
 
 class Admin(UI):
     def report(self, n):
-        start = now() // D * D - (n - 1) * D
+        start = day_start(now()) - (n - 1) * D
         daily = list(
             self.con.execute(
                 """with days as (select generate_series(%(lo)s::bigint,%(hi)s::bigint,86400) i),
-                reg as (select joined/86400*86400 i,count(*) reg from users where joined>=%(lo)s group by 1),
-                conn as (select trial/86400*86400 i,count(*) conn from users where trial>=%(lo)s group by 1),
-                paid as (select t/86400*86400 i,sum(stars) paid from payments where t>=%(lo)s group by 1),
-                refunded as (select refund/86400*86400 i,sum(stars) refunded from payments where refund>=%(lo)s group by 1)
+                reg as (select (joined+10800)/86400*86400-10800 i,count(*) reg from users where joined>=%(lo)s group by 1),
+                conn as (select (trial+10800)/86400*86400-10800 i,count(*) conn from users where trial>=%(lo)s group by 1),
+                paid as (select (t+10800)/86400*86400-10800 i,sum(stars) paid from payments where t>=%(lo)s group by 1),
+                refunded as (select (refund+10800)/86400*86400-10800 i,sum(stars) refunded from payments where refund>=%(lo)s group by 1)
                 select i,coalesce(reg.reg,0) reg,coalesce(conn.conn,0) conn,coalesce(paid.paid,0) paid,
                 coalesce(refunded.refunded,0) refunded from days left join reg using(i) left join conn using(i)
                 left join paid using(i) left join refunded using(i) order by i""",
@@ -153,7 +153,7 @@ class Admin(UI):
         conversion = {
             r["day"]: r["pct"]
             for r in self.q(
-                "select joined/86400*86400 as day,round(100.0*count(*) filter(where exists(select from payments p where p.u=users.u and refund is null))/count(*))::int pct from users where joined>=%s group by 1",
+                "select (joined+10800)/86400*86400-10800 as day,round(100.0*count(*) filter(where exists(select from payments p where p.u=users.u and refund is null))/count(*))::int pct from users where joined>=%s group by 1",
                 start,
             )
         }
@@ -446,7 +446,7 @@ class Admin(UI):
         """Report database, media and queue sizes."""
         if not self.admin:
             return self.show("home")
-        from datetime import UTC, datetime
+        from datetime import datetime
 
         def mb(n):
             n = int(n or 0)
@@ -480,7 +480,9 @@ class Admin(UI):
             done = self.val("select count(*) from drive_outbox where status='done'")
             drive = f"{self.tr('Очередь Drive|Drive queue')}: {pending} · {self.tr('выгружено|uploaded')} {done}"
         oldest_txt = (
-            datetime.fromtimestamp(int(oldest), UTC).strftime("%Y-%m-%d %H:%M") if oldest else "—"
+            datetime.fromtimestamp(int(oldest), LOCAL).strftime("%Y-%m-%d %H:%M %Z")
+            if oldest
+            else "—"
         )
         return self.say(
             self.tr("🗄 Хранилище|🗄 Storage")
@@ -497,9 +499,9 @@ class Admin(UI):
         if not self.admin:
             return self.show("home")
         import subprocess
-        from datetime import UTC, datetime
+        from datetime import datetime
 
-        name = f"toplyte-backup-{datetime.now(UTC).strftime('%Y-%m-%d-%H%M')}.sql"
+        name = f"toplyte-backup-{datetime.now(LOCAL).strftime('%Y-%m-%d-%H%M')}.sql"
         try:
             out = subprocess.run(
                 ["pg_dump", os.environ["DATABASE_URL"], "--no-owner"],
@@ -534,15 +536,31 @@ class Admin(UI):
             return self.show("home")
 
         gd = GDrive()
-        if drive_delta.enabled() or (not gd.enabled and installed()):
+        if drive_delta.enabled():
+            pages = {
+                "stats": "📊 Статистика|📊 Statistics",
+                "archives": "📦 Архивы|📦 Archives",
+                "diagnostics": "🔍 Диагностика|🔍 Diagnostics",
+                "settings": "⚙️ Настройки|⚙️ Settings",
+            }
+            subpage = action in pages
+            buttons = [] if subpage else [(label, ["gdrive", key]) for key, label in pages.items()]
+            buttons.extend(
+                [
+                    ("🔄 Обновить|🔄 Refresh", ["gdrive", action] if subpage else ["gdrive"]),
+                    ("‹ Назад|‹ Back", ["gdrive"] if subpage else ["admin"]),
+                ]
+            )
             return self.say(
-                report(
-                    self.tr,
-                    now(),
-                    drive_delta.summary(self) + "\n" + monitoring.inventory(self.tr)
-                    if drive_delta.enabled()
-                    else "",
-                ),
+                monitoring.drive_page(self, action),
+                buttons,
+                grid=[2, 2, 2],
+                root=True,
+                heading=True,
+            )
+        if not gd.enabled and installed():
+            return self.say(
+                report(self.tr, now()),
                 [("Обновить статус|Refresh status", ["gdrive"])],
                 heading=True,
             )
@@ -763,7 +781,7 @@ class Admin(UI):
         return self.show("stale")
 
     def schedule(self, mode, *a):
-        from datetime import UTC, datetime
+        from datetime import datetime
 
         self.back = ["admin", "scheduled"] if mode != "scheduled" else ["admin"]
         if mode == "templates":
@@ -852,7 +870,7 @@ class Admin(UI):
         for row in self.q(
             "select * from planned where active and (period>0 or due>0) order by due limit 30"
         ):
-            when = datetime.fromtimestamp(row["due"] + 10800, UTC).strftime("%d.%m %H:%M")
+            when = datetime.fromtimestamp(row["due"], LOCAL).strftime("%d.%m %H:%M")
             keys.append(
                 (
                     "× " + when + " · " + dec(row["body"]).replace("|", " ")[:19],

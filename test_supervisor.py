@@ -53,6 +53,7 @@ def test_inventory(state, monkeypatch):
         and report["checked"] == 13
         and report["free"] == 100
     )
+    assert report["recent"] == [(1798052340, 3)]
     data = b"bad"
     with pytest.raises(ops.Failure, match="mismatch"):
         ops.audit_drive()
@@ -244,10 +245,13 @@ def test_install_checks_user_and_writes_isolated_units(state, monkeypatch):
     user = "toplytespy"
     ops.install(repo)
     dropin = state / "toplyte-spy.service.d/80-toplyte-health.conf"
+    timer = state / "toplyte-ops.timer"
+    timer.write_text(ops.OLD_TIMER)
     dropin.write_text(ops.OLD_DROPIN)
     ops.BIN.write_bytes(b"known")
     monkeypatch.setattr(ops, "PREVIOUS", hashlib.sha256(b"known").hexdigest())
     ops.install(repo)
+    assert timer.read_text() == ops.TIMER
     assert dropin.read_text() == ops.DROPIN
     assert ("enable", "--now", "toplyte-ops.timer") in calls
     assert (state / "ops.enabled").is_file()

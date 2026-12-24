@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 STATE = Path("/var/lib/spy-drive-status")
@@ -20,6 +21,7 @@ RUNTIME = Path("/run/toplyte-spy")
 UNITS = Path("/etc/systemd/system")
 BOT = "toplyte-spy.service"
 TASK = "toplyte-ops"
+PRIOR_OPS = "04e60147017353c1cfe5909da9280023b260fd867bdc303d862b01e2042dbb9a"
 PREVIOUS = "ceea4548be236dccadbe0243b2a86022d1b8f160b9c711791ee95c8b3c5c3f15"
 BIN = Path("/usr/local/sbin/toplyte-ops.py")
 CONFIG = Path("/etc/shop-bot-rclone.conf")
@@ -36,7 +38,7 @@ UMask=0022
 PrivateTmp=yes
 NoNewPrivileges=yes
 """
-TIMER = """[Unit]
+OLD_TIMER = """[Unit]
 Description=Supervise Toplyte every five minutes
 [Timer]
 OnBootSec=3min
@@ -45,6 +47,7 @@ AccuracySec=10s
 [Install]
 WantedBy=timers.target
 """
+TIMER = OLD_TIMER.replace("OnUnitInactiveSec=5min", "OnCalendar=*-*-* *:00/5:00 UTC")
 OLD_DROPIN = """[Service]
 RuntimeDirectory=toplyte-spy
 RuntimeDirectoryMode=0750
@@ -110,6 +113,18 @@ def rc(*args):
     return cmd("/usr/bin/rclone", "--config", CONFIG, "--retries", "2", *args, timeout=150)
 
 
+def recent_archives(batches):
+    # ZIP names encode creation time in UTC, not the time of a later retry.
+    recent = []
+    for item in sorted(batches, key=lambda f: f["Name"], reverse=True)[:6]:
+        try:
+            created = datetime.strptime(item["Name"][:16], "%Y%m%dT%H%M%S%z")
+            recent.append((int(created.timestamp()), item["Size"]))
+        except (ValueError, OverflowError):
+            continue
+    return recent
+
+
 def audit_drive():
     # Only trust the destination recorded by the existing root-owned full job.
     remote, expected = (STATE / "target").read_text().splitlines()
@@ -120,6 +135,7 @@ def audit_drive():
         raise Failure("latest_mismatch")
     folder = remote + "/Changes"
     receipt = read(STATE / "minute.json")
+    scanned = int(time.time())
     try:
         files = json.loads(rc("lsjson", folder, "--files-only", "--max-depth", "1"))
     except Failure as exc:
@@ -138,12 +154,13 @@ def audit_drive():
     if len(matches) != 1 or not 0 < matches[0]["Size"] <= 64 * 1024**2:
         raise Failure("zip_not_unique_or_missing")
     data = rc("cat", folder + "/" + matches[0]["Name"], "--count", str(matches[0]["Size"] + 1))
-    if hashlib.sha256(data).hexdigest() != sha:
+    if len(data) != matches[0]["Size"] or hashlib.sha256(data).hexdigest() != sha:
         raise Failure("zip_hash_mismatch")
     result = dict(
         probe=receipt.get("probe", "unknown"),
-        at=int(time.time()),
+        at=scanned,
         checked=receipt["at"],
+        recent=recent_archives(batches),
         count=len(batches),
         size=sum(f["Size"] for f in batches),
     )
@@ -341,7 +358,11 @@ def periodic(name, seconds, action):
     path = STATE / (name + ".json")
     last = read(path)
     now = int(time.time())
-    if now - last.get("attempt", 0) < seconds:
+    if name == "inventory" and seconds:
+        # Wall-clock slots tolerate systemd scheduling jitter.
+        if last.get("attempt", 0) // seconds == now // seconds:
+            return
+    elif now - last.get("attempt", 0) < seconds:
         return
     try:
         data = action()
@@ -374,11 +395,7 @@ def supervise(repo):
         for timer in ("spy-drive-minute.timer", "spy-archive-drive.timer"):
             if system("show", timer, "-p", "ActiveState", "--value") == "failed":
                 system("restart", timer)
-        periodic(
-            "inventory",
-            3300 if not read(STATE / "inventory.json").get("error") else 600,
-            audit_drive,
-        )
+        periodic("inventory", 600, audit_drive)
 
 
 def install(repo):
@@ -412,7 +429,9 @@ def install(repo):
         if not path.exists():
             continue
         current = path.read_bytes()
-        if path == BIN and hashlib.sha256(current).hexdigest() == PREVIOUS:
+        if path == UNITS / (TASK + ".timer") and current == OLD_TIMER.encode():
+            continue
+        if path == BIN and hashlib.sha256(current).hexdigest() in (PREVIOUS, PRIOR_OPS):
             continue
         if path == service / "80-toplyte-health.conf" and current == OLD_DROPIN.encode():
             continue
@@ -428,6 +447,7 @@ def install(repo):
     if system("show", "toplyte-spy-update.timer", "-p", "LoadState", "--value") == "loaded":
         system("disable", "--now", "toplyte-spy-update.timer")
     system("enable", "--now", TASK + ".timer")
+    system("restart", TASK + ".timer")
     atomic(STATE / "ops.enabled", b"1")
     system("start", "--no-block", TASK + ".service")
     print("Monitoring active. Check /admin and /gdrive.")

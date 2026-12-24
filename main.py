@@ -9,7 +9,7 @@ from pathlib import Path
 import psycopg
 
 from admin import Admin
-from core import APIError, D, admin_ids, api, db, dec, enc, migrate, now, token
+from core import LOCAL, APIError, D, admin_ids, api, db, dec, enc, migrate, now, token
 from gdrive import DriveBusy, DriveMissing
 from ui import HIDDEN, MENU, PUBLIC
 
@@ -31,9 +31,7 @@ _gdrive_flush_lock = threading.Lock()
 
 def _safe_drive_name(name):
     """Keep peer labels safe for local sync without truncating the suffix."""
-    cleaned = "".join(
-        ch if ch not in "/\\\n\r\t" and ord(ch) >= 32 else "-" for ch in name
-    )
+    cleaned = "".join(ch if ch not in "/\\\n\r\t" and ord(ch) >= 32 else "-" for ch in name)
     return " ".join(cleaned.split()).strip()[:100] or "chat"
 
 
@@ -194,9 +192,10 @@ class Bot(Admin):
                             "Повторный спам. Лимит включён на 5 минут.|Repeated spam. Five-minute cooldown applied.",
                         )
                 return
-            if self.val(
-                "select 1 from throttle where u=%s and until_t>%s", u, now()
-            ) and cmd != "paysupport":
+            if (
+                self.val("select 1 from throttle where u=%s and until_t>%s", u, now())
+                and cmd != "paysupport"
+            ):
                 return
             if r["state"] or r["muted"]:
                 self.q("update users set state=null,muted=false where u=%s", u)
@@ -500,10 +499,7 @@ class Bot(Admin):
                     # heartbeat is older than today's 09:00.
                     today09 = stamp - (stamp % 86400) + 9 * 3600
                     last = int(
-                        self.val(
-                            "select coalesce(max(t),0) from health where k='digest'"
-                        )
-                        or 0
+                        self.val("select coalesce(max(t),0) from health where k='digest'") or 0
                     )
                     if stamp % 86400 >= 9 * 3600 and last < today09:
                         self.q(
@@ -512,10 +508,7 @@ class Bot(Admin):
                             stamp,
                         )
                         since = stamp - 86400
-                        lines = int(
-                            self.val("select count(*) from msgs where t>=%s", since)
-                            or 0
-                        )
+                        lines = int(self.val("select count(*) from msgs where t>=%s", since) or 0)
                         people = int(
                             self.val(
                                 "select count(distinct p) from msgs where t>=%s",
@@ -524,10 +517,7 @@ class Bot(Admin):
                             or 0
                         )
                         joined = int(
-                            self.val(
-                                "select count(*) from users where joined>=%s", since
-                            )
-                            or 0
+                            self.val("select count(*) from users where joined>=%s", since) or 0
                         )
                         self.alert(
                             "daily_digest",
@@ -567,7 +557,7 @@ class Bot(Admin):
             _gdrive_flush_lock.release()
 
     def _drive_lines(self, gd, group, label, stats, cutoff):
-        from datetime import UTC, datetime
+        from datetime import datetime
 
         key = group["u"], group["p"], group["day"]
         # Never re-read closed parts. Legacy files larger than the cap stay intact.
@@ -593,7 +583,7 @@ class Bot(Admin):
         ids = [r["id"] for r in pending]
         rows = sorted(previous + pending, key=lambda r: (r["ts"], r["id"]))
         body = "".join(
-            f"[{datetime.fromtimestamp(r['ts'], UTC):%Y-%m-%d %H:%M}] {r['sender']}: {r['line']}\n"
+            f"[{datetime.fromtimestamp(r['ts'], LOCAL):%Y-%m-%d %H:%M %Z}] {r['sender']}: {r['line']}\n"
             for r in rows
         ).encode()
         try:

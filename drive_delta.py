@@ -7,10 +7,10 @@ import os
 import tempfile
 import time
 import zipfile
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
-from core import db, dec, now
+from core import LOCAL, day_start, db, dec, now
 from drive_status import STATUS
 
 ROOT = STATUS.parent
@@ -62,7 +62,7 @@ def receipt():
         if (
             isinstance(value, dict)
             and type(value.get("at")) is int
-            and 0 < value["at"] < 253402300800
+            and 0 < value["at"] < 253402290000
             and isinstance(value.get("sha"), str)
         ):
             return value
@@ -75,7 +75,8 @@ def acknowledge(bot):
     # A crash between COMMIT and unlink simply replays the same deletes.
     if not PENDING.exists():
         return True
-    sha = receipt().get("sha")
+    ack = receipt()
+    sha = ack.get("sha")
     if not sha or digest(PENDING) != sha:
         return False
     with zipfile.ZipFile(PENDING) as z:
@@ -85,6 +86,27 @@ def acknowledge(bot):
             ids = [row["id"] for row in items if row["part"] == part]
             if ids:
                 bot.q("delete from drive_delta where part=%s and event=any(%s)", part, ids)
+        # Never open user ZIPs in the root uploader. Store only totals, bound
+        # to the receipt, in the same transaction as queue acknowledgement.
+        if items and ack.get("verified") is True and ack.get("probe") is False:
+            previous = batch_stats(bot)
+            today = 0
+            if previous and day_start(previous["at"]) == day_start(ack["at"]):
+                today = previous["today"]
+            if not previous or previous["sha"] != sha:
+                today += 1
+            totals = dict(
+                sha=sha,
+                messages=len({r["msg"] for r in items if r["part"] == "event"}),
+                files=sum(r["part"] == "media" for r in items),
+                today=today,
+            )
+            bot.q(
+                """insert into health(k,t,detail) values('delta_batch',%s,%s)
+                   on conflict(k) do update set t=excluded.t,detail=excluded.detail""",
+                ack["at"],
+                json.dumps(totals),
+            )
     PENDING.unlink()
     return True
 
@@ -107,6 +129,10 @@ def prepare(bot):
         join msgs m on m.id=e.msg where d.retry_at<=%s order by d.retry_at,d.event,d.part limit 250""",
         now(),
     ).fetchall()
+    bot.q(
+        "insert into health(k,t) values('delta_check',%s) on conflict(k) do update set t=excluded.t",
+        now(),
+    )
     # Do not send user data until a data-free probe completes its round trip.
     if not (ROOT / "hourly").exists():
         rows = []
@@ -177,37 +203,95 @@ def run(name, stop, bot_class):
             stop.wait(5)
 
 
-def summary(bot):
+def clock(t):
+    if type(t) is not int or not 0 < t < 253402290000:
+        return "—"
+    return datetime.fromtimestamp(t, LOCAL).strftime("%d.%m %H:%M:%S")
+
+
+def batch_stats(bot):
+    row = bot.one("select t,detail from health where k='delta_batch'")
+    if row:
+        stats = json.loads(row["detail"])
+        return dict(stats, at=row["t"])
+
+
+def queue_status(bot):
     tr = bot.tr
+    t = now()
     data = receipt()
+    batch = batch_stats(bot)
     count = bot.one("select count(*) n,count(*) filter(where attempts>0) retries from drive_delta")
-    lines = [tr("Изменения · каждую минуту|Changes · every minute")]
-    if data:
-        at = datetime.fromtimestamp(data["at"], UTC)
-        lines.append(tr("Последняя отправка|Last upload") + f" · {at:%d.%m %H:%M:%S} UTC")
-        if data.get("verified") is True:
-            label = tr("Проба|Probe") if data.get("probe") else tr("Пакет|Batch")
-            lines.append(label + tr(" · прочитан с Диска ✓| · Drive read-back ✓"))
-    else:
-        lines.append(tr("Ожидается первая отправка|Waiting for first upload"))
-    lines.append(
-        tr("В очереди|Pending")
-        + f" · {count['n']} / "
-        + tr("повторы|retries")
-        + f" · {count['retries']}"
-    )
-    if not (ROOT / "target").exists():
-        lines.append(tr("Ожидаем завершения полной копии|Waiting for full snapshot"))
+    checked = bot.val("select t from health where k='delta_check'")
+    heartbeat = bot.val("select t from health where k='delta'")
     try:
-        age = now() - PENDING.stat().st_mtime
+        age = t - PENDING.stat().st_mtime
+    except FileNotFoundError:
+        age = None
     except OSError:
-        age = 0
-    if age > 300:
-        lines.append(
-            tr("⚠️ Пакет не подтверждён более 5 минут|⚠️ Batch unconfirmed for over 5 minutes")
-        )
+        age = -1
+    problem = True
     if (ROOT / "minute.error").exists():
-        lines.append(tr("⚠️ Ошибка выгрузки, будет повтор|⚠️ Upload failed, will retry"))
-    if not bot.val("select 1 from health where k='delta' and t>%s", now() - 180):
-        lines.append(tr("Подготовка пакетов не подтверждена|Producer heartbeat missing"))
-    return "\n".join(lines)
+        state = tr("Ошибка отправки · будет повтор|Upload failed · will retry")
+    elif not (ROOT / "target").exists():
+        state = tr("Ждём полную копию|Waiting for full snapshot")
+    elif not heartbeat or not 0 <= t - heartbeat <= 180:
+        state = tr("Нет сигнала обработчика|Producer heartbeat missing")
+    elif age is not None and age < 0:
+        state = tr("Проверьте очередь ZIP|Check ZIP spool")
+    elif age is not None and age > 300:
+        state = tr("ZIP не подтверждён > 5 мин|ZIP unconfirmed > 5 min")
+    elif count["retries"]:
+        state = tr("Повторная обработка|Retry pending")
+    elif age is not None:
+        state = tr("Ждём подтверждения ZIP|Awaiting ZIP receipt")
+        problem = False
+    elif not checked or not 0 <= t - checked <= 180:
+        state = tr("Нет свежей проверки|Queue check overdue")
+    elif data.get("verified") is not True:
+        state = tr("Нет подтверждения Drive|No Drive confirmation")
+    else:
+        problem = False
+        state = (
+            tr("Ожидают отправки|Pending upload")
+            if count["n"]
+            else tr("Новых изменений нет|No changes pending")
+        )
+    lines = [
+        tr("Изменения · каждую минуту|Changes · every minute"),
+        tr("Проверка очереди|Queue check") + " · " + clock(checked),
+        (tr("Проба|Probe") if data.get("probe") else tr("Отправка|Last upload"))
+        + " · "
+        + clock(data.get("at"))
+        + (" ✓" if data.get("verified") is True else ""),
+    ]
+    if (
+        batch
+        and batch["sha"] == data.get("sha")
+        and batch["at"] == data["at"]
+        and data.get("verified") is True
+        and data.get("probe") is False
+    ):
+        lines.append(
+            tr("Сообщений|Messages")
+            + f" {batch['messages']} · "
+            + tr("Медиа|Media")
+            + f" {batch['files']}"
+        )
+    today = (batch["today"] if batch["at"] >= day_start(t) else 0) if batch else "—"
+    lines.extend(
+        [
+            tr("ZIP сегодня|ZIPs today")
+            + f" {today}\n"
+            + tr("Очередь|Pending")
+            + f" {count['n']} · "
+            + tr("Повторы|Retries")
+            + f" {count['retries']}",
+            ("⚠️ " if problem else "") + state,
+        ]
+    )
+    return "\n".join(lines), problem
+
+
+def summary(bot):
+    return "☁️ Google Drive · UTC+3\n" + queue_status(bot)[0]
