@@ -727,7 +727,10 @@ class Bot(Admin):
                     and (a[0] != "notify" or j["c"])
                     and (not j["c"] or self.link(u) == j["c"])
                 ):
-                    if a[0] == "news_delivery":
+                    if a[0] == "retry_media":
+                        self.retry_media(*a[1:])
+                        ok = True
+                    elif a[0] == "news_delivery":
                         item = self.one(
                             "select body,creator from planned where id=%s and active", a[1]
                         )
