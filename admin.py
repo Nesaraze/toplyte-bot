@@ -476,10 +476,10 @@ class Admin(UI):
         listing = ", ".join(r["word"] for r in rows) if rows else "—"
         return self.say(
             self.tr(
-                "Слова в отслеживаемых чатах: админы получают уведомление при совпадении.\n"
-                "Поиск без учёта регистра, повторное срабатывание — раз в час.\n\nСписок: "
-                "|Tracked words: admins get a notification on a match.\n"
-                "Case-insensitive, repeats limited to once an hour.\n\nList: "
+                "Каждое совпадение в ваших подключённых личных чатах и доступных боту группах и каналах.\n"
+                "Новые сообщения, подписи и правки · без учёта регистра и без пауз.\n\nСписок: "
+                "|Every match in your connected chats and accessible groups and channels.\n"
+                "New messages, captions and edits · case-insensitive, no cooldown.\n\nList: "
             )
             + listing,
             keys,
