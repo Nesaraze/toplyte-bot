@@ -24,3 +24,5 @@ pytest==9.2.0
 pytest-cov==7.1.0
 ruff==0.17.7
 typing_extensions==4.16.0
+pypdf==7.4.2
+reportlab==5.2.0
