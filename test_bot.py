@@ -649,7 +649,7 @@ def test_lifetime_admin(b):
     msg(b, 3, "/premium")
     assert "Free forever" in b.out[-1][1]["caption"]
     msg(b, 3, "/admin")
-    assert len(b.out[-1][1]["reply_markup"]["inline_keyboard"]) == 4
+    assert len(b.out[-1][1]["reply_markup"]["keyboard"]) == 4
 
 
 def test_mobile_cards(b):
@@ -1731,22 +1731,22 @@ def test_compact_admin_panel(b):
     b.q("update users set lang='ru' where u=3")
     b.out.clear()
     msg(b, 3, "/admin")
-    assert b.out[-2][1]["reply_markup"] == {"remove_keyboard": True}
+    assert len(b.out) == 1
     kb = b.out[-1][1]["reply_markup"]
-    assert "keyboard" not in kb
-    assert [len(row) for row in kb["inline_keyboard"]] == [2, 2, 2, 2]
-    click(b, 3, "Ещё ›", 45)
+    assert kb["resize_keyboard"] and kb["one_time_keyboard"]
+    assert kb["is_persistent"] is False
+    assert [len(row) for row in kb["keyboard"]] == [2, 2, 2, 1]
+    click(b, 3, "Ещё ›")
     assert "Оформление" in str(b.out[-1])
+    assert "inline_keyboard" in b.out[-1][1]["reply_markup"]
     click(b, 3, "‹ Назад", 45)
-    click(b, 3, "▴ Свернуть", 45)
-    assert "GOLD" not in str(b.out[-1])
-    assert len(b.out[-1][1]["reply_markup"]["inline_keyboard"]) == 1
-    click(b, 3, "▾ Открыть панель", 45)
-    assert "Пользователи" in str(b.out[-1])
-    edits = [kw["message_id"] for method, kw in b.out if method == "editMessageText"]
-    assert edits == [45, 45, 45, 45]
-    msg(b, 3, "/admin")
-    assert sum(kw.get("reply_markup", {}).get("remove_keyboard", False) for _, kw in b.out) == 1
+    assert b.out[-1][1]["reply_markup"] == kb
+    click(b, 3, "Ещё ›")
+    click(b, 3, "▴ Свернуть", 46)
+    assert b.out[-1][0] == "editMessageText" and b.out[-1][1]["message_id"] == 46
+    click(b, 3, "▾ Открыть панель", 46)
+    assert b.out[-1][1]["reply_markup"] == kb
+    assert not any(kw.get("reply_markup", {}).get("remove_keyboard") for _, kw in b.out)
     msg(b, 3, "⌨ Скрыть панель")
     assert b.out[-1][1]["reply_markup"] == {"remove_keyboard": True}
     msg(b, 1, "/admin")
