@@ -8,6 +8,7 @@ import httpx
 import psutil
 from PIL import Image, ImageDraw, ImageFont
 
+import monitoring
 from core import APIError, D, date, dec, enc, media_dir, now, token
 from ui import MENU, UI
 
@@ -541,7 +542,13 @@ class Admin(UI):
         gd = GDrive()
         if drive_delta.enabled() or (not gd.enabled and installed()):
             return self.say(
-                report(self.tr, now(), drive_delta.summary(self) if drive_delta.enabled() else ""),
+                report(
+                    self.tr,
+                    now(),
+                    drive_delta.summary(self) + "\n" + monitoring.inventory(self.tr)
+                    if drive_delta.enabled()
+                    else "",
+                ),
                 [("Обновить статус|Refresh status", ["gdrive"])],
                 heading=True,
             )
@@ -1528,6 +1535,7 @@ class Admin(UI):
                 title += self.tr("\n🟠 GOLD · нет активных тарифов|\n🟠 GOLD · no active plans")
             else:
                 title += self.tr("\n🟢 GOLD · кошелёк подключён|\n🟢 GOLD · wallet connected")
+            title += "\n\n" + monitoring.dashboard(self)
             return self.admin_keyboard(title, "owner")
         if mode in ("plan_show", "plan_price", "plan_preview", "plan_apply"):
             self.back = ["admin", "section", "sales"]
@@ -1629,6 +1637,7 @@ class Admin(UI):
             lines = [
                 self.tr("Система|System"),
                 self.tr("База данных доступна ✓|Database connected ✓"),
+                monitoring.dashboard(self, detailed=True),
                 self.tr("Процессор · |CPU · ") + f"{psutil.cpu_percent()}%",
                 self.tr("Память · |Memory · ") + f"{psutil.virtual_memory().percent}%",
                 self.tr("Свободно на диске · |Free space · ")
@@ -1650,6 +1659,8 @@ class Admin(UI):
             return self.say(
                 "\n".join(lines),
                 [
+                    ("Архив Google Drive|Drive archive", ["gdrive"]),
+                    ("Обновить статус|Refresh status", ["admin", "health"]),
                     ("Проверить оплату|Check payments", ["admin", "diagnostic"]),
                     ("Версии|Versions", ["admin", "versions"]),
                 ],

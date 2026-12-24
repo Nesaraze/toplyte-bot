@@ -172,6 +172,9 @@ def summary(bot):
     if data:
         at = datetime.fromtimestamp(data["at"], UTC)
         lines.append(tr("Последняя отправка|Last upload") + f" · {at:%d.%m %H:%M:%S} UTC")
+        if data.get("verified") is True:
+            label = tr("Проба|Probe") if data.get("probe") else tr("Пакет|Batch")
+            lines.append(label + tr(" · прочитан с Диска ✓| · Drive read-back ✓"))
     else:
         lines.append(tr("Ожидается первая отправка|Waiting for first upload"))
     lines.append(

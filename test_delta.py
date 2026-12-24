@@ -126,7 +126,8 @@ def test_verified_handoff(b, spool, monkeypatch):
     event(b)
     delta.prepare(b)
     minute.upload()
-    assert calls == ["cat", "copyto", "cat", "copyto"]
+    assert calls == ["cat", "copyto", "cat", "copyto", "cat"]
+    assert delta.receipt()["verified"] and not delta.receipt()["probe"]
     delta.prepare(b)
     assert not delta.PENDING.exists()
 

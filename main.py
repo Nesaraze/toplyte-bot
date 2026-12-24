@@ -4,6 +4,7 @@ import os
 import threading
 import time
 from itertools import groupby
+from pathlib import Path
 
 import psycopg
 
@@ -384,6 +385,14 @@ class Bot(Admin):
 
             if WALLET_MARKER.exists():
                 monitor_wallet(self)
+            import monitoring
+
+            if monitoring.installed() or os.getenv("ALERTS") == "yes":
+                try:
+                    with self.con.transaction():
+                        monitoring.notify(self)
+                except Exception:
+                    logger.exception("Operations checks failed")
             if os.getenv("ALERTS") == "yes":
                 if self.val("select 1 from health where k='backup' and t<%s", now() - 36 * 3600):
                     self.alert(
@@ -526,6 +535,8 @@ class Bot(Admin):
                 "insert into health values('worker',%s) on conflict(k) do update set t=excluded.t",
                 now(),
             )
+
+        heartbeat("worker")
 
     def gdrive_flush(self, force=False):
         """Synchronous bounded pass. Only the dedicated worker schedules passes."""
@@ -823,6 +834,17 @@ def drive_worker(name, stop):
             stop.wait(60)
         finally:
             gd.close()
+
+
+RUNTIME = Path("/run/toplyte-spy")
+
+
+def heartbeat(key):
+    try:
+        if RUNTIME.is_dir():
+            (RUNTIME / key).touch()
+    except OSError:
+        logger.warning("Heartbeat unavailable: %s", key)
 
 
 def mark(con, k):
@@ -1126,6 +1148,7 @@ def poll(con, b):
         try:
             updates = api("getUpdates", offset=offset, allowed_updates=TYPES, timeout=12, limit=20)
             mark(con, "poll")
+            heartbeat("poll")
             for x in sorted(updates, key=lambda e: "pre_checkout_query" not in e):
                 try:
                     b.update(x)
