@@ -4,7 +4,7 @@ import os
 import secrets
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -14,6 +14,7 @@ from cryptography.fernet import Fernet
 from psycopg.rows import dict_row
 
 D = 86400
+LOCAL = timezone(timedelta(hours=3), "UTC+3")
 POL = "2"
 logger = logging.getLogger("core")
 # Bot API refuses downloads above this size; larger files are never fetched.
@@ -106,8 +107,16 @@ def now():
     return int(time.time())
 
 
+def day_start(t):
+    return int(
+        datetime.fromtimestamp(t, LOCAL)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .timestamp()
+    )
+
+
 def date(t):
-    return datetime.fromtimestamp(t, UTC).strftime("%Y-%m-%d %H:%M:%S UTC") if t else "—"
+    return datetime.fromtimestamp(t, LOCAL).strftime("%Y-%m-%d %H:%M:%S %Z") if t else "—"
 
 
 def token():

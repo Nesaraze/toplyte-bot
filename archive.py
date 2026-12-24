@@ -1,11 +1,11 @@
 import json
-from datetime import UTC, datetime
+from datetime import datetime
 from html import escape
 
 from cryptography.fernet import InvalidToken
 from httpx import HTTPError
 
-from core import MEDIA, APIError, D, Store, date, dec, media_dir, now, unseal
+from core import LOCAL, MEDIA, APIError, D, Store, date, day_start, dec, media_dir, now, unseal
 
 EXPORT_PART_BYTES = 8_000_000
 
@@ -14,7 +14,7 @@ def period(s):
     a, b, *p = s.split()
 
     def stamp(v):
-        return int(datetime.strptime(v, "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
+        return int(datetime.strptime(v, "%Y-%m-%d").replace(tzinfo=LOCAL).timestamp())
 
     lo, hi = stamp(a), stamp(b) + D
     if hi <= lo or len(p) > 1:
@@ -225,11 +225,11 @@ class Archive(Store):
     def pretty(self, stamp, short=False):
         if not stamp or stamp == "—":
             return "—"
-        dt = datetime.strptime(stamp[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        dt = datetime.strptime(stamp[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=LOCAL)
         months = self.tr(
             "янв фев мар апр май июн июл авг сен окт ноя дек|Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec"
         ).split()
-        today = datetime.fromtimestamp(now(), UTC).date()
+        today = datetime.fromtimestamp(now(), LOCAL).date()
         if short and dt.date() == today:
             return dt.strftime("%H:%M")
         label = f"{dt.day} {months[dt.month - 1]}"
@@ -237,7 +237,7 @@ class Archive(Store):
             return label
         if dt.year != today.year:
             label += " " + str(dt.year)
-        return label + dt.strftime(", %H:%M UTC")
+        return label + dt.strftime(", %H:%M UTC+3")
 
     def person(self, name):
         if not name or name.isdecimal():
@@ -552,7 +552,7 @@ class Archive(Store):
                 return (b'{"part":%d,"final":' % part) + flag + b',"messages":[', b"]}\n"
             return (
                 (
-                    self.tr("Переписка · время UTC · часть |Conversation · UTC · part ")
+                    self.tr("Переписка · время UTC+3 · часть |Conversation · UTC+3 · part ")
                     + str(part)
                     + "\n\n"
                 ).encode("utf-8"),
@@ -639,7 +639,8 @@ class Archive(Store):
 
     def heat_stats(self, lo, hi, p):
         rows = self.q(
-            """select extract(hour from to_timestamp(t)) h, extract(dow from to_timestamp(t)) d,
+            """select extract(hour from to_timestamp(t) at time zone interval '+03:00') h,
+                      extract(dow from to_timestamp(t) at time zone interval '+03:00') d,
                       count(*) n from msgs
                where u=%s and expiry>%s and t>=%s and t<%s and (%s=0 or p=%s) group by 1,2""",
             self.u,
@@ -663,7 +664,7 @@ class Archive(Store):
         names = self.tr("Вс Пн Вт Ср Чт Пт Сб|Sun Mon Tue Wed Thu Fri Sat").split()
         week = " · ".join(f"{names[i]} {n}" for i, n in enumerate(days) if n)
         return (
-            self.tr("По часам · UTC|By hour · UTC")
+            self.tr("По часам · UTC+3|By hour · UTC+3")
             + "\n"
             + "\n".join(lines)
             + self.tr("\n\nПо дням недели|\n\nBy weekday")
@@ -834,10 +835,10 @@ class Archive(Store):
             title
             + "\n\n"
             + body
-            + self.tr("\n\nПо сохранённым событиям · UTC|\n\nRetained events · UTC"),
+            + self.tr("\n\nПо сохранённым событиям · UTC+3|\n\nRetained events · UTC+3"),
             [(label, ["view", name, f]) for name, label in self.STATS_MODES if name != mode]
             + [
-                (label, ["view", mode, [now() // D * D - (days - 1) * D, now() + 1, p]])
+                (label, ["view", mode, [day_start(now()) - (days - 1) * D, now() + 1, p]])
                 for days, label in [
                     (1, "Сегодня|Today"),
                     (7, "Неделя|Week"),
@@ -870,14 +871,14 @@ class Archive(Store):
         if cmd == "range":
             return self.ask(
                 "period",
-                "С и по включительно, UTC. ID чата необязателен|Inclusive UTC dates, optional chat ID",
+                "С и по включительно, UTC+3. ID чата необязателен|Inclusive UTC+3 dates, optional chat ID",
                 *a,
                 example="2026-01-01 2026-01-31",
             )
         if cmd == "history":
             return self.show("chats")
         if cmd == "stats":
-            start = now() // D * D - 29 * D
+            start = day_start(now()) - 29 * D
             return self.browse("view", cmd, [start, now() + 1, 0])
         if cmd == "view":
             if a[0] == "peers":
@@ -909,7 +910,7 @@ class Archive(Store):
                 + " · "
                 + (
                     self.tr("Сегодня|Today")
-                    if lo == now() // D * D and hi <= now() + 1
+                    if lo == day_start(now()) and hi <= now() + 1
                     else self.pretty(date(lo)).split(",")[0]
                     + " — "
                     + self.pretty(date(hi - 1)).split(",")[0]
@@ -929,7 +930,7 @@ class Archive(Store):
                         strict=True,
                     )
                 )
-                + self.tr("\n\nПо сохранённым событиям · UTC|\n\nRetained events · UTC"),
+                + self.tr("\n\nПо сохранённым событиям · UTC+3|\n\nRetained events · UTC+3"),
                 [(label, ["view", name, [lo, hi, p]]) for name, label in self.STATS_MODES[1:]]
                 + [
                     (label, ["view", key, f])
@@ -941,7 +942,7 @@ class Archive(Store):
                 ]
                 + ([] if p else [("По чатам|By chat", ["view", "peers", f])])
                 + [
-                    (label, ["view", "stats", [now() // D * D - (days - 1) * D, now() + 1, p]])
+                    (label, ["view", "stats", [day_start(now()) - (days - 1) * D, now() + 1, p]])
                     for days, label in [
                         (1, "Сегодня|Today"),
                         (7, "Неделя|Week"),

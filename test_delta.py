@@ -264,3 +264,80 @@ def test_drive_pending_does_not_delay_notifications(b, spool):
     ]
     assert all(part in edit for part in ("Было", "Первое", "Стало", "Второе"))
     assert "удалил" in deleted and "Второе" in deleted and "Первое" not in deleted
+
+
+def test_verified_counts_replay_midnight_and_queue(b, spool):
+    from archive import period
+    from core import date, day_start
+
+    midnight = day_start(now()) + 86400
+    b.clock[0] = midnight - 60
+    setup(b)
+    for flag in ("hourly", "target"):
+        (spool / flag).touch()
+    fetch(b, "image.jpg")
+    event(b, photo=[{"file_id": "file"}], text=None, caption="photo")
+    delta.prepare(b)
+
+    def confirm():
+        (spool / "minute.json").write_text(
+            json.dumps(dict(sha=delta.digest(delta.PENDING), at=now(), verified=True, probe=False))
+        )
+        assert delta.acknowledge(b)
+
+    saved = delta.PENDING.read_bytes()
+    confirm()
+    delta.PENDING.write_bytes(saved)
+    confirm()
+    stats = delta.batch_stats(b)
+    assert stats["messages"] == stats["files"] == stats["today"] == 1
+    b.clock[0] += 30
+    event(b, m=2)
+    delta.prepare(b)
+    confirm()
+    assert delta.batch_stats(b)["today"] == 2
+    b.clock[0] = midnight
+    b.q("insert into health(k,t) values('delta',%s)", now())
+    delta.prepare(b)
+    b.context(3)
+    status, warning = delta.queue_status(b)
+    assert not warning and "ZIPs today 0" in status and "No changes pending" in status
+    assert "00:00:00" in status and "23:59:30" in status
+    (spool / "minute.error").touch()
+    assert "Upload failed" in delta.summary(b)
+    event(b, m=3)
+    delta.prepare(b)
+    confirm()
+    assert delta.batch_stats(b)["today"] == 1
+    day = date(midnight)[:10]
+    assert period(f"{day} {day}") == [midnight, midnight + 86400, 0]
+    b.context(1)
+    assert "00 █" in b.heat_stats(midnight, midnight + 1, 0)
+
+
+def test_drive_navigation(b, spool, monkeypatch):
+    from test_bot import click
+
+    monkeypatch.setattr(drive_status, "service_state", lambda: "idle")
+    (spool / "hourly").touch()
+    (spool / "inventory.json").write_text(
+        json.dumps(dict(at=now(), count=1, size=1536, checked=now(), recent=[[now(), 1536]]))
+    )
+    msg(b, 3, "/gdrive")
+    assert [len(row) for row in b.out[-1][1]["reply_markup"]["inline_keyboard"]] == [2, 2, 2]
+    assert "in 60 min" in str(b.out[-1])
+    b.clock[0] += 60
+    click(b, 3, "🔄 Refresh", 22)
+    assert "in 59 min" in str(b.out[-1])
+    for label, expected in [
+        ("📦 Archives", "1.5 KiB"),
+        ("📊 Statistics", "SHA-256"),
+        ("🔍 Diagnostics", "rclone"),
+        ("⚙️ Settings", "every 10 min"),
+    ]:
+        click(b, 3, label, 22)
+        assert expected in str(b.out[-1])
+        click(b, 3, "‹ Back", 22)
+    b.context(1)
+    b.gdrive("archives")
+    assert "KiB" not in str(b.out[-1])

@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from archive import Archive, period
-from core import POL, D, admin_ids, date, dec, enc, now, token
+from core import LOCAL, POL, D, admin_ids, date, dec, enc, now, token
 
 PUBLIC = (
     "start",
@@ -462,11 +462,9 @@ class UI(Archive):
             if k == "schedule_text" and len(s) <= 1500:
                 return self.panel("draft", s)
         if k == "schedule_date" and self.role in ("owner", "manager"):
-            from datetime import UTC, datetime
+            from datetime import datetime
 
-            due = (
-                int(datetime.strptime(s, "%d.%m.%Y %H:%M").replace(tzinfo=UTC).timestamp()) - 10800
-            )
+            due = int(datetime.strptime(s, "%d.%m.%Y %H:%M").replace(tzinfo=LOCAL).timestamp())
             if due <= now():
                 raise ValueError
             return self.panel("repeat", a[0], s, due)

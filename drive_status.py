@@ -2,8 +2,10 @@
 
 import json
 import subprocess
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
+
+from core import LOCAL
 
 STATUS = Path("/var/lib/spy-drive-status/verified.json")
 
@@ -28,7 +30,7 @@ def snapshot():
             return None
         if any(type(data[k]) is not int or not 0 <= data[k] < 2**40 for k in keys):
             return None
-        if not 0 < data["at"] < 253402300800:
+        if not 0 < data["at"] < 253402290000:
             return None
         return data
     except (ValueError, KeyError, TypeError, OSError, RecursionError):
@@ -95,7 +97,7 @@ def report(tr, now, minute=""):
         return "\n".join(
             lines + [tr("Ожидаем подтверждение архива|Waiting for a verified snapshot")]
         )
-    stamp = datetime.fromtimestamp(data["at"], UTC)
+    stamp = datetime.fromtimestamp(data["at"], LOCAL)
     if hourly and now - data["at"] > 90 * 60:
         lines.append(tr("⚠️ Нет полной копии более 90 минут|⚠️ No full snapshot for over 90 minutes"))
     elif not hourly and now - data["at"] > 30 * 60:
@@ -103,7 +105,7 @@ def report(tr, now, minute=""):
     lines.extend(
         [
             tr("Последняя проверенная копия|Last verified snapshot") + f" · {data['slot']}",
-            f"{stamp:%Y-%m-%d %H:%M:%S} UTC",
+            f"{stamp:%Y-%m-%d %H:%M:%S %Z}",
             tr("Общее время|Total time") + f" · {data['total'] // 60}:{data['total'] % 60:02d}",
             "",
         ]

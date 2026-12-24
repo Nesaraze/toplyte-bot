@@ -3,11 +3,11 @@
 import json
 import re
 import shutil
-from datetime import UTC, datetime
+from datetime import datetime
 
 import drive_delta
 import drive_status
-from core import now
+from core import LOCAL, now
 
 STATES = {
     "current": "актуально|current",
@@ -51,6 +51,14 @@ def read(name):
                     and 0 <= v < 2**64
                 ):
                     result[k] = v
+                elif k == "recent" and isinstance(v, list):
+                    result[k] = [
+                        pair
+                        for pair in v[:6]
+                        if isinstance(pair, list)
+                        and len(pair) == 2
+                        and all(type(n) is int and 0 <= n < 2**64 for n in pair)
+                    ]
                 elif k in ("error", "ok") and type(v) is bool:
                     result[k] = v
                 elif k == "state" and isinstance(v, str) and v in STATES:
@@ -69,10 +77,20 @@ def read(name):
 
 def stamp(t):
     return (
-        datetime.fromtimestamp(t, UTC).strftime("%d.%m %H:%M UTC")
-        if type(t) is int and 0 < t < 253402300800
+        datetime.fromtimestamp(t, LOCAL).strftime("%d.%m %H:%M %Z")
+        if type(t) is int and 0 < t < 253402290000
         else "—"
     )
+
+
+def size_label(n):
+    if n is None:
+        return "—"
+    if n < 1024:
+        return f"{n} B"
+    if n < 2**20:
+        return f"{n / 1024:.1f} KiB"
+    return f"{n / 2**20:.1f} MiB"
 
 
 def inventory(tr):
@@ -80,7 +98,7 @@ def inventory(tr):
     if not d:
         return tr("ZIP · нет инвентаризации|ZIP · no inventory")
     lines = []
-    if d.get("error") or now() - d.get("at", 0) > 7200:
+    if d.get("error") or not 0 <= now() - d.get("at", 0) <= 1800:
         lines.append(tr("⚠️ Проверка Drive неактуальна|⚠️ Drive audit overdue or failed"))
         if d.get("reason"):
             lines.append(
@@ -96,10 +114,9 @@ def inventory(tr):
                 )
             )
     if "count" in d:
-        lines.append(
-            f"ZIP · {d['count']} · {d.get('size', 0) / 2**20:.1f} MiB · {stamp(d.get('at'))}"
-        )
-        lines.append(tr("SHA-256 ✓ · пакет от |SHA-256 ✓ · batch from ") + stamp(d.get("checked")))
+        lines.append(f"ZIP · {d['count']} · {size_label(d.get('size'))} · {stamp(d.get('at'))}")
+        if d.get("checked"):
+            lines.append(tr("SHA-256 ✓ · пакет от |SHA-256 ✓ · batch from ") + stamp(d["checked"]))
         lines.append(
             tr("Свободно на Drive · |Drive free · ")
             + (f"{d['free'] / 2**30:.2f} GiB" if "free" in d else "—")
@@ -202,7 +219,7 @@ def notify(bot):
     if not drive_delta.enabled():
         return
     inv = read("inventory")
-    if inv.get("error") or overdue(inv, 7200):
+    if inv.get("error") or overdue(inv, 1800):
         bot.alert("inventory", "Проверьте аудит ZIP: /gdrive|Check ZIP audit: /gdrive")
     if "free" in inv:
         capacity("Drive", "Drive", inv["free"], inv.get("total"))
@@ -231,3 +248,113 @@ def notify(bot):
             "delta_stalled",
             "Ошибка или задержка минутной архивации: /gdrive|Minute backup error or delay: /gdrive",
         )
+
+
+def drive_page(bot, action):
+    tr = bot.tr
+    t = now()
+    inv = read("inventory")
+    hourly = (drive_delta.ROOT / "hourly").is_file()
+    if action == "diagnostics":
+        return drive_status.report(tr, t, drive_delta.summary(bot) + "\n" + inventory(tr))
+    if action == "settings":
+        return (
+            tr("⚙️ Настройки · UTC+3|⚙️ Settings · UTC+3")
+            + "\n\n"
+            + tr(
+                "Изменения · каждую минуту при наличии данных|Changes · every minute when data is available"
+            )
+            + "\n"
+            + (
+                tr("Полная копия · в начале часа|Full backup · top of the hour")
+                if hourly
+                else tr("Полная копия · прежний график|Full backup · previous schedule")
+            )
+            + "\n"
+            + tr("Сверка Drive|Drive audit")
+            + " · "
+            + (tr("каждые 10 мин|every 10 min") if "recent" in inv else "—")
+            + "\n\n"
+            + tr(
+                "Расписание меняется на сервере. «Обновить» перечитывает статус без запуска копирования.|Schedule is managed on the server. Refresh reads status without starting a backup."
+            )
+        )
+    if action == "archives":
+        lines = [
+            tr("📦 Архивы · создание ZIP · UTC+3|📦 Archives · ZIP creation · UTC+3"),
+            tr("Сверка|Audit") + " · " + stamp(inv.get("at")),
+        ]
+        if inv.get("error") or not 0 <= t - inv.get("at", 0) <= 1800:
+            lines.append(tr("⚠️ Нет свежей сверки|⚠️ No fresh audit"))
+        for created, size in inv.get("recent", []):
+            lines.append(drive_delta.clock(created) + " · " + size_label(size))
+        if not inv.get("recent"):
+            lines.append(tr("Список пока недоступен|List not available yet"))
+        return "\n".join(lines)
+    if action == "stats":
+        return (
+            tr("📊 Статистика · UTC+3|📊 Statistics · UTC+3")
+            + "\n\n"
+            + drive_delta.queue_status(bot)[0]
+            + "\n\n"
+            + inventory(tr)
+            + "\n\n"
+            + tr(
+                "Сегодня — подтверждённые ZIP с изменениями с начала учёта. Список на Диске включает пробы.|Today counts confirmed change ZIPs since tracking began. Drive totals include probes."
+            )
+        )
+    queue, warning = drive_delta.queue_status(bot)
+    snap = drive_status.snapshot()
+    state = drive_status.service_state()
+    stale = not snap or not 0 <= t - snap["at"] <= (5400 if hourly else 1800)
+    audit = inv.get("error") or not 0 <= t - inv.get("at", 0) <= 1800
+    warning = warning or stale or audit or state in ("failed", "unknown")
+    title = tr("☁️ Google Диск|☁️ Google Drive") + " · UTC+3"
+    lines = [
+        title,
+        tr("🟠 Проверьте статус|🟠 Check status") if warning else tr("🟢 Работает|🟢 Operational"),
+        "",
+        queue,
+        "",
+        tr("Полная копия · раз в час|Full backup · hourly")
+        if hourly
+        else tr("Полная копия|Full backup"),
+    ]
+    if snap:
+        minutes, seconds = divmod(snap["total"], 60)
+        lines.append(
+            ("⚠️ " if stale else "✓ ")
+            + drive_delta.clock(snap["at"])
+            + f" · ⏱ {minutes}:{seconds:02d}"
+        )
+    else:
+        lines.append(tr("Нет подтверждения|Not verified yet"))
+    if state != "idle":
+        lines.append(
+            tr(
+                {
+                    "running": "Идёт копирование|Backup in progress",
+                    "unknown": "Служба недоступна|Service state unavailable",
+                    "failed": "⚠️ Ошибка запуска|⚠️ Last run failed",
+                }[state]
+            )
+        )
+    if hourly:
+        left = 3600 - t % 3600
+        lines.append(
+            tr("По плану|Scheduled")
+            + " · "
+            + datetime.fromtimestamp(t + left, LOCAL).strftime("%H:%M")
+            + tr(f" · через {(left + 59) // 60} мин| · in {(left + 59) // 60} min")
+        )
+    lines.append("")
+    lines.append(
+        tr("Свободно|Free") + " · " + (f"{inv['free'] / 2**30:.2f} GiB" if "free" in inv else "—")
+    )
+    lines.append(
+        ("⚠️ " if audit else "")
+        + tr("Сверка Drive|Drive audit")
+        + " · "
+        + drive_delta.clock(inv.get("at"))
+    )
+    return "\n".join(lines)
