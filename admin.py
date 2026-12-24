@@ -537,27 +537,9 @@ class Admin(UI):
 
         gd = GDrive()
         if drive_delta.enabled():
-            pages = {
-                "stats": "📊 Статистика|📊 Statistics",
-                "archives": "📦 Архивы|📦 Archives",
-                "diagnostics": "🔍 Диагностика|🔍 Diagnostics",
-                "settings": "⚙️ Настройки|⚙️ Settings",
-            }
-            subpage = action in pages
-            buttons = [] if subpage else [(label, ["gdrive", key]) for key, label in pages.items()]
-            buttons.extend(
-                [
-                    ("🔄 Обновить|🔄 Refresh", ["gdrive", action] if subpage else ["gdrive"]),
-                    ("‹ Назад|‹ Back", ["gdrive"] if subpage else ["admin"]),
-                ]
-            )
-            return self.say(
-                monitoring.drive_page(self, action),
-                buttons,
-                grid=[2, 2, 2],
-                root=True,
-                heading=True,
-            )
+            from drive_tools import panel
+
+            return panel(self, action)
         if not gd.enabled and installed():
             return self.say(
                 report(self.tr, now()),
