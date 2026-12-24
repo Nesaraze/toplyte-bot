@@ -121,6 +121,15 @@ def dashboard(bot, detailed=False):
     tr = bot.tr
     disk = shutil.disk_usage("/")
     d, state = release()
+    update = tr("Обновления|Updates") + " · " + tr(STATES[state]) + " " + d.get("rev", "")
+    if not detailed:
+        summary = tr("Диск|Disk") + f" · {disk.used * 100 // disk.total}%"
+        if drive_delta.enabled():
+            count = bot.val("select count(*) from drive_delta")
+            summary += tr(f"   ·   Очередь ZIP: {count}|   ·   ZIP queue: {count}")
+            if (drive_delta.ROOT / "minute.error").exists():
+                summary += " ⚠️"
+        return summary + "\n" + update
     lines = [
         tr("Диск сервера|Server disk")
         + f" · {disk.used * 100 // disk.total}% · {disk.free / 2**30:.1f} GiB "
@@ -142,21 +151,19 @@ def dashboard(bot, detailed=False):
         )
         if (drive_delta.ROOT / "minute.error").exists():
             lines.append(tr("⚠️ Ошибка передачи ZIP|⚠️ ZIP transfer failed"))
-        if detailed:
-            lines.append(inventory(tr))
-    lines.append(tr("Обновления|Updates") + " · " + tr(STATES[state]) + " " + d.get("rev", ""))
-    if detailed:
-        if d.get("error") and d.get("reason"):
-            lines.append(d["reason"])
-        lines.append(tr("Проверка|Check") + " · " + stamp(d.get("attempt")))
-        rec = read("recovery")
-        if rec:
-            lines.append(
-                tr("Перезапуск|Restart")
-                + " · "
-                + stamp(rec.get("at"))
-                + (" ✓" if rec.get("ok") else " ⚠️")
-            )
+        lines.append(inventory(tr))
+    lines.append(update)
+    if d.get("error") and d.get("reason"):
+        lines.append(d["reason"])
+    lines.append(tr("Проверка|Check") + " · " + stamp(d.get("attempt")))
+    rec = read("recovery")
+    if rec:
+        lines.append(
+            tr("Перезапуск|Restart")
+            + " · "
+            + stamp(rec.get("at"))
+            + (" ✓" if rec.get("ok") else " ⚠️")
+        )
     return "\n".join(lines)
 
 

@@ -302,7 +302,12 @@ class Bot(Admin):
                         self.back = [act[1]]
                     if act[0] in ("purchases", "promo", "buy"):
                         self.back = ["premium"]
+                    if cb and self.admin and act[0] in ("gdrive", "storage", "keywords"):
+                        self.back = ["admin"] if act[0] == "gdrive" else ["admin", "more"]
                     if cb and act[0] in (
+                        "gdrive",
+                        "storage",
+                        "keywords",
                         "home",
                         "profile",
                         "gifts",
