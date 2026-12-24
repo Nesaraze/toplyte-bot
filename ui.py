@@ -492,6 +492,18 @@ class UI(Archive):
             return self.manage("preview", k[6:], s)
         return self.show("stale")
 
+    def gold_status(self, u):
+        if self.permanent(u):
+            return self.tr("Бессрочно|Lifetime")
+        end = self.end(u)
+        if end > now():
+            return self.tr("До |Until ") + self.pretty(date(end))
+        if self.trial_grant(u):
+            return self.tr(
+                "Без подписки · пробный период использован|Inactive · trial already used"
+            )
+        return self.tr("Без подписки|Inactive")
+
     def copy_for(self, slot):
         return self.val(
             "select body from public_copy where lang=%s and slot=%s",
@@ -678,14 +690,7 @@ class UI(Archive):
                 return self.browse("view", "stats", [a[0] - 7 * D, a[0], 0])
             return
         if k == "profile":
-            end = self.end(u)
-            status = (
-                self.tr("Бессрочно|Lifetime")
-                if self.admin
-                else self.tr("До |Until ") + self.pretty(date(end))
-                if end > now()
-                else self.tr("Без подписки|Inactive")
-            )
+            status = self.gold_status(u)
             title = self.tr("👑 Личный кабинет\n\nGOLD · |👑 Profile\n\nGOLD · ") + status
             keys = menu("premium history stats support settings")
             if not self.admin:
@@ -929,7 +934,12 @@ class UI(Archive):
         if k == "guide":
             if c and cons:
                 return self.say(
-                    "Подключено ✓\n\nУправлять списком чатов можно в настройках Telegram.|Connected ✓\n\nManage your chats in Telegram settings.",
+                    self.tr("Подключено ✓|Connected ✓")
+                    + "\nGOLD · "
+                    + self.gold_status(u)
+                    + self.tr(
+                        "\n\nУправлять списком чатов можно в настройках Telegram.|\n\nManage your chats in Telegram settings."
+                    ),
                     [
                         ("Настройки Telegram ↗|Telegram settings ↗", "tg://settings/edit"),
                         ("Проверить связь|Check connection", ["check"]),
@@ -1034,7 +1044,12 @@ class UI(Archive):
                         " в разделе «Автоматизация чатов».</blockquote>| in Chat Automation.</blockquote>"
                     )
                 )
-                if not self.admin and not r["trial"] and self.end(u) <= now():
+                if (
+                    not self.admin
+                    and r["trial"] is None
+                    and not self.trial_grant(u)
+                    and self.end(u) <= now()
+                ):
                     days = self.val("select trial_days from bot_preferences")
                     if days:
                         title += self.tr(

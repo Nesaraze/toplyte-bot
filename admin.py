@@ -216,10 +216,10 @@ class Admin(UI):
         trial = paid = 0
         ends = self.subscription_summary()
         for r in self.q(
-            "select u,trial,(select d from grants where id='trial'||users.u) trial_length,exists(select from payments p where p.u=users.u and refund is null) as paying from users where not blocked"
+            "select u,(select t+d from grants where id='trial'||users.u) trial_end,exists(select from payments p where p.u=users.u and refund is null) as paying from users where not blocked"
         ):
             if not self.permanent(r["u"]) and ends.get(r["u"], 0) > now():
-                if r["trial"] and r["trial"] + (r["trial_length"] or 0) > now():
+                if (r["trial_end"] or 0) > now():
                     trial += 1
                 elif r["paying"]:
                     paid += 1
@@ -262,19 +262,63 @@ class Admin(UI):
                     "select u from handles where digest=%s", self.handle_key(s.lstrip("@"))
                 )
             )
-            if not uid or not self.user(uid):
+            account = self.user(uid) if uid else None
+            if not account:
                 return self.say(
                     "Не найден. Попросите пользователя открыть /start.|Not found. Ask them to open /start."
                 )
+            trial = self.trial_grant(uid)
+            details = [
+                self.tr("Пользователь · |User · ") + str(uid),
+                "GOLD · " + self.gold_status(uid),
+                self.tr("Первое подключение · |First connection · ") + date(account["trial"]),
+            ]
+            if trial:
+                details.append(
+                    self.tr("Пробный выдан · |Trial granted · ")
+                    + date(trial["t"])
+                    + f" · {trial['d'] // D}"
+                    + self.tr(" дн.| days")
+                )
+            else:
+                details.append(self.tr("Пробный не выдавался|No trial grant"))
+            other = self.one(
+                "select id,t,d from grants where u=%s and id<>%s and revoked is null order by t desc,id desc limit 1",
+                uid,
+                f"trial{uid}",
+            )
+            if other:
+                kinds = {
+                    "gift:": "Подарок|Gift",
+                    "manual": "Вручную|Manual",
+                    "promo:": "Промокод|Promo",
+                    "ref": "Реферал|Referral",
+                    "pay": "Оплата или подарок|Payment or gift",
+                }
+                kind = next(
+                    (label for prefix, label in kinds.items() if other["id"].startswith(prefix)),
+                    "Начисление|Grant",
+                )
+                details.append(
+                    self.tr("Последний бонус или покупка|Last bonus or purchase")
+                    + "\n"
+                    + self.tr(kind)
+                    + " · "
+                    + date(other["t"])
+                    + f" · {other['d'] // D}"
+                    + self.tr(" дн.| days")
+                )
+            if account["blocked"]:
+                details.append(self.tr("Заблокирован|Blocked"))
             return self.say(
-                self.tr("Пользователь · |User · ") + str(uid) + "\n" + self.access_label(uid),
+                "\n".join(details),
                 [
                     ("🎁 Подарить GOLD|🎁 Gift GOLD", ["admin", "gift_choose", uid]),
                     (
                         "Снять блокировку|Unblock",
                         ["admin", "preview", "access", f"{uid}/unblock/0/admin"],
                     )
-                    if self.user(uid)["blocked"]
+                    if account["blocked"]
                     else (
                         "Заблокировать на неделю|Block for a week",
                         ["admin", "preview", "access", f"{uid}/block/7/admin"],
