@@ -1733,7 +1733,8 @@ def test_compact_admin_panel(b):
     msg(b, 3, "/admin")
     assert len(b.out) == 1
     kb = b.out[-1][1]["reply_markup"]
-    assert kb["resize_keyboard"] and kb["one_time_keyboard"]
+    assert kb["resize_keyboard"]
+    assert kb["one_time_keyboard"] is False
     assert kb["is_persistent"] is False
     assert [len(row) for row in kb["keyboard"]] == [2, 2, 2, 1]
     click(b, 3, "Ещё ›")
@@ -1746,6 +1747,10 @@ def test_compact_admin_panel(b):
     assert b.out[-1][0] == "editMessageText" and b.out[-1][1]["message_id"] == 46
     click(b, 3, "▾ Открыть панель", 46)
     assert b.out[-1][1]["reply_markup"] == kb
+    b.alert("release_manual", "Обновления: нужна ручная установка.")
+    b.work()
+    assert "ручная установка" in b.out[-1][1]["text"]
+    assert set(b.out[-1][1]["reply_markup"]) == {"inline_keyboard"}
     assert not any(kw.get("reply_markup", {}).get("remove_keyboard") for _, kw in b.out)
     msg(b, 3, "⌨ Скрыть панель")
     assert b.out[-1][1]["reply_markup"] == {"remove_keyboard": True}
