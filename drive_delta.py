@@ -38,6 +38,19 @@ def enqueue(bot, event, media):
         LOG.exception("Delta queue failed; keep original event for full backup")
 
 
+def enqueue_media(bot, event):
+    # A retry can complete after the event ZIP has already been acknowledged.
+    if enabled():
+        try:
+            with bot.con.transaction():
+                bot.q(
+                    "insert into drive_delta(event,part) values(%s,'media') on conflict do nothing",
+                    event,
+                )
+        except Exception:
+            LOG.exception("Deferred attachment queue failed")
+
+
 def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()

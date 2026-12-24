@@ -117,8 +117,11 @@ class Archive(Store):
         ):
             return
         row = self.one(
-            "select id,media,media_sent from events where msg=%s and media is not null order by ts desc,id desc limit 1 for update",
+            """select id,media,media_sent from events where msg=%s and media is not null
+               and (%s or id=%s) order by ts desc,id desc limit 1 for update""",
             m["id"],
+            manual or m["k"] == "del",
+            i,
         )
         if not row or (row["media_sent"] and not manual):
             return

@@ -197,6 +197,10 @@ def migrate(con):
                     rekey_review(con)
 
 
+class RetryMedia(Exception):
+    """Telegram temporarily unavailable; defer the download to the worker."""
+
+
 class MediaTooLarge(Exception):
     pass
 
@@ -525,12 +529,18 @@ class Store:
                         f"Три переподключения за час · {u}. Повторный пробный доступ не выдан.|Three reconnects within an hour · {u}. No extra trial issued.",
                     )
 
-    def capture(self, x, media, owner):
+    def capture(self, x, media, owner, *, timeout=120):
         """Fetch self-destruct media now: its Telegram reference dies with the timer."""
         kind, fid = media
         try:
             info = self.send("getFile", file_id=fid)
-        except (APIError, httpx.HTTPError, ValueError):
+        except APIError as exc:
+            if exc.args[0] == 429 or exc.args[0] >= 500:
+                raise RetryMedia(exc.args[1] if exc.args[0] == 429 else 1) from None
+            return None
+        except httpx.TransportError:
+            raise RetryMedia(1) from None
+        except (httpx.HTTPError, ValueError):
             return None
         if not isinstance(info, dict):
             return None
@@ -541,9 +551,15 @@ class Store:
         if not path:
             return None
         try:
-            response = client.get(file_url(path), timeout=120)
+            response = client.get(file_url(path), timeout=timeout)
             response.raise_for_status()
             raw = response.content
+        except httpx.TransportError:
+            raise RetryMedia(1) from None
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code >= 500:
+                raise RetryMedia(1) from None
+            return None
         except (httpx.HTTPError, ValueError, KeyError, AttributeError):
             return None
         if len(raw) > MAX_MEDIA_BYTES:
@@ -627,6 +643,43 @@ class Store:
             ).fetchall():
                 self.unlink_media(row["token"])
 
+    def retry_media(self, event, media, until):
+        """One bounded retry. Deleted, expired or disconnected records stay unavailable."""
+        from drive_delta import enqueue_media
+
+        u, c = self.u, self.delivery_link
+        if not c or now() > until or self.link(u) != c or not self.allowed(u):
+            return
+        since = self.agreed(u).get("media_since")
+        if not since:
+            return
+        msg = self.one(
+            """select m.*,e.ts,e.k from events e join msgs m on e.msg=m.id
+               where e.id=%s and m.u=%s and m.c=%s and m.expiry>%s and m.t>=%s
+               and e.media is null and not e.delivered for update of e""",
+            event,
+            u,
+            c,
+            now(),
+            since,
+        )
+        if not msg:
+            return
+        try:
+            saved = self.capture({}, media, u, timeout=6)
+        except RetryMedia:
+            return
+        except MediaTooLarge:
+            return self.job(u, ["too_large"], c)
+        if not saved:
+            return
+        blob = enc(saved)
+        self.q("update events set media=%s,saved=true,delivered=true where id=%s", blob, event)
+        enqueue_media(self, event)
+        if msg["k"] == "new":
+            self.drive_enqueue(msg, msg["ts"], None, blob, event)
+        self.job(u, ["deliver_media", event], c)
+
     def pending_media(self, u, c, p, stamp, limit=3):
         """Queue captured view-once files the owner has not seen yet."""
         rows = self.q(
@@ -643,28 +696,31 @@ class Store:
             self.q("update events set delivered=true where id=%s", row["id"])
             self.job(u, ["deliver_media", row["id"]], c, delay=1)
 
-    def rescue(self, u, c, reply):
+    def rescue(self, u, c, p, reply):
         """Keep media the owner replied to before Telegram destroys it.
 
-        View-once content never arrives as its own business update, so the
-        replied-to message is the last place the file is still readable. Timer
-        media is always captured; already archived ordinary media is left alone.
+        Some files appear only in the reply. Do not duplicate a successful
+        automatic capture when the owner subsequently replies.
         """
         if not isinstance(reply, dict):
             return
         media = attachment(reply)
         if not media or not self.allowed(u):
             return
-        known = self.val(
-            "select 1 from msgs where u=%s and c=%s and m=%s",
+        known = self.one(
+            """select m.id,exists(select 1 from events e where e.msg=m.id and e.saved) saved
+            from msgs m where u=%s and c=%s and p=%s and m=%s""",
             u,
             c,
+            p,
             reply.get("message_id"),
         )
-        if known and not timer(reply):
+        if known and (known["saved"] or not timer(reply)):
             return
         try:
             saved = self.capture(reply, media, u)
+        except RetryMedia:
+            return
         except MediaTooLarge:
             self.job(u, ["too_large"], c)
             return
@@ -696,7 +752,7 @@ class Store:
             return (
                 "Признаки в ответе Telegram — "
                 + ", ".join(reasons)
-                + ". Копия будет сохранена при получении."
+                + ". Это признаки в ответе, не подтверждение получения оригинала."
             )
         media = attachment(original)
         if not media:
@@ -733,7 +789,7 @@ class Store:
             and not peer
             and x.get("date", 0) >= until - 300
         ):
-            self.test_peers[(u, c)] = (p, x["date"], x["message_id"])
+            self.test_peers[(u, c)] = (p, x["date"], x["message_id"], 0)
             self.job(
                 u,
                 [
@@ -749,6 +805,15 @@ class Store:
             and author == p
             and any(k in x for k in ("photo", "video", "video_note", "voice"))
         ):
+            if x.get("date", 0) >= peer[1] and x.get("message_id", 0) > peer[2] and peer[3] < 5:
+                self.test_peers[(u, c)] = (*peer[:3], peer[3] + 1)
+                if not attachment(x):
+                    result = "Нет доступного идентификатора файла."
+                elif timer(x):
+                    result = "Есть ID файла и признак таймера или защиты."
+                else:
+                    result = "Есть ID файла, признаков таймера нет."
+                self.job(u, ["reply_result", f"Без ответа · №{peer[3] + 1} · " + result], c)
             return True
         if author != u or text != "тест":
             return False
@@ -811,7 +876,7 @@ class Store:
         since = self.val("select stamp from links where c=%s and u=%s and active", c, u)
         if since is None:
             return
-        if k == "new" and self.reply_probe(u, c, x):
+        if k in ("new", "edit") and self.reply_probe(u, c, x):
             return
         active = self.permanent(u) or now() < self.end(u)
         notices = []
@@ -819,6 +884,7 @@ class Store:
         for m in x["message_ids"] if delete else [x["message_id"]]:
             msg = self.one("select * from msgs where u=%s and c=%s and p=%s and m=%s", u, c, p, m)
             media = None
+            retry = None
             if delete:
                 if not msg or msg["expiry"] <= now():
                     self.val(
@@ -835,7 +901,7 @@ class Store:
                 ts = None
             else:
                 if k == "new" and x.get("from", {}).get("id") == u:
-                    self.rescue(u, c, x.get("reply_to_message"))
+                    self.rescue(u, c, p, x.get("reply_to_message"))
                 has_media = any(key in x for key in MEDIA)
                 mark = timer(x)
                 # Timer media is always captured before Telegram destroys it.
@@ -860,6 +926,9 @@ class Store:
                             ):
                                 raise MediaTooLarge
                             media = self.capture(x, media, u)
+                        except RetryMedia as exc:
+                            retry = (media, max(1, exc.args[0]))
+                            media = None
                         except MediaTooLarge:
                             self.job(u, ["too_large"], c)
                             return
@@ -914,16 +983,25 @@ class Store:
             from drive_delta import enqueue
 
             enqueue(self, e, blob)
+            if e and retry and retry[1] <= 60 and author == p:
+                self.job(u, ["retry_media", e, retry[0], now() + 90], c, delay=retry[1])
             if e and k in ("edit", "del") and msg["author"] == p:
                 notices.append(e)
             if e and k == "new":
                 self.drive_enqueue(msg, ts, body, blob, e)
                 self.keyword_scan(msg, body)
-                if saved:
-                    # Timer media disappears from Telegram on its own, so the
-                    # captured copy is forwarded now instead of waiting for
-                    # the owner to reply or for a delete update.
-                    self.q("update events set delivered=true where id=%s", e)
+            if e and saved:
+                # A caption edit may repeat the same media. Auto-send only
+                # the first captured attachment for this message.
+                self.q("update events set delivered=true where id=%s", e)
+                if k == "new" or (
+                    author == p
+                    and not self.val(
+                        "select 1 from events where msg=%s and saved and delivered and id<>%s limit 1",
+                        msg["id"],
+                        e,
+                    )
+                ):
                     self.job(u, ["deliver_media", e], c, delay=1)
             if not delete:
                 late = self.one(
@@ -950,9 +1028,7 @@ class Store:
                 and k == "del"
                 and msg["author"] == p
                 and active
-                and self.val(
-                    "select 1 from events where msg=%s and media is not null", msg["id"]
-                )
+                and self.val("select 1 from events where msg=%s and media is not null", msg["id"])
             ):
                 self.job(u, ["deliver_media", e], c, delay=3)
             if e and k == "new" and author == u:
@@ -1119,6 +1195,7 @@ class Store:
             self.reward(u, "pay", charge)
         self.job(u, ["claim", info["claim"]] if info.get("gift") else ["paid", o["target"]])
         return True
+
 
 # Local Stars bridge. Kernel credentials authenticate both ends.
 class PeerError(RuntimeError):
