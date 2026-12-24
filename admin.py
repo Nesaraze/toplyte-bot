@@ -604,8 +604,8 @@ class Admin(UI):
         )
 
     def admin_keyboard(self, title, role):
-        # A one-time reply keyboard stays available via Telegram's input bar
-        # after selection. ReplyKeyboardRemove would also remove the toggle.
+        # Let Telegram handle manual collapse and reopening. Do not request
+        # auto-hide after a selection or force the panel to stay visible.
         rows = self.admin_rows(role)
         return self.send(
             "sendMessage",
@@ -615,7 +615,7 @@ class Admin(UI):
                 "keyboard": [[{"text": self.tr(label)} for label, _ in row] for row in rows],
                 "resize_keyboard": True,
                 "is_persistent": False,
-                "one_time_keyboard": True,
+                "one_time_keyboard": False,
             },
         )
 
