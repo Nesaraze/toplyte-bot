@@ -332,12 +332,11 @@ class Admin(UI):
         support = ("💬 Поддержка|💬 Support", ["admin", "tickets"])
         campaigns = ("📣 Рассылки|📣 Campaigns", ["admin", "scheduled"])
         reports = ("📊 Отчёты|📊 Reports", ["admin", "reports"])
-        collapse = ("▴ Свернуть|▴ Collapse", ["admin", "collapse"])
         if role != "owner":
             rows = [[support]]
             if role == "manager":
                 rows.append([reports, campaigns])
-            return rows + [[collapse]]
+            return rows
         if more:
             return [
                 [campaigns, reports],
@@ -347,7 +346,7 @@ class Admin(UI):
                 ],
                 [("👤 Команда|👤 Team", ["admin", "team"]), ("📤 Экспорт|📤 Export", ["export"])],
                 [("🗄 Хранилище|🗄 Storage", ["storage"]), ("💾 Бэкап|💾 Backup", ["backup"])],
-                [("‹ Назад|‹ Back", ["admin"]), collapse],
+                [("‹ Назад|‹ Back", ["admin"]), ("▴ Свернуть|▴ Collapse", ["admin", "collapse"])],
             ]
         return [
             [
@@ -359,7 +358,7 @@ class Admin(UI):
                 ("🌐 Google Диск|🌐 Google Drive", ["gdrive"]),
                 ("⚙ Система|⚙ System", ["admin", "health"]),
             ],
-            [("Ещё ›|More ›", ["admin", "more"]), collapse],
+            [("Ещё ›|More ›", ["admin", "more"])],
         ]
 
     def gdrive_backfill(self, limit=1000):
@@ -604,38 +603,24 @@ class Admin(UI):
             heading=True,
         )
 
-    def admin_keyboard(self, title, role, more=False):
-        # Telegram cannot remove a reply keyboard and attach inline buttons in
-        # the same request. Retire the old keyboard once, not on every Back.
-        if not self.edit_id and self.val(
-            """insert into audit(u,t,kind,detail) select %s,%s,'inline_panel',%s
-            where not exists(select 1 from audit where u=%s and kind='inline_panel') returning u""",
-            self.u,
-            now(),
-            enc([]),
-            self.u,
-        ):
-            self.send(
-                "sendMessage",
-                chat_id=self.u,
-                text=self.tr(
-                    "Меню теперь под сообщением. Открыть снова — /admin.|Controls are now below the message. Reopen with /admin."
-                ),
-                reply_markup={"remove_keyboard": True},
-                disable_notification=True,
-            )
-        rows = self.admin_rows(role, more)
-        return self.say(
-            title,
-            [button for row in rows for button in row],
-            grid=[len(row) for row in rows],
-            root=True,
-            raw=True,
-            heading=True,
+    def admin_keyboard(self, title, role):
+        # A one-time reply keyboard stays available via Telegram's input bar
+        # after selection. ReplyKeyboardRemove would also remove the toggle.
+        rows = self.admin_rows(role)
+        return self.send(
+            "sendMessage",
+            chat_id=self.u,
+            text=title,
+            reply_markup={
+                "keyboard": [[{"text": self.tr(label)} for label, _ in row] for row in rows],
+                "resize_keyboard": True,
+                "is_persistent": False,
+                "one_time_keyboard": True,
+            },
         )
 
     def admin_key(self, text):
-        # Old Telegram clients may still send labels from the reply keyboard.
+        # Keep the old removal command available, but never use it to collapse.
         if text in ("⌨ Скрыть панель", "⌨ Hide panel"):
             return ["hide_panel"]
         if not self.role:
@@ -647,12 +632,14 @@ class Admin(UI):
                 return ["admin", "team"]
             if text in ("📤 Экспорт переписки", "📤 Export conversation"):
                 return ["export"]
-        pages = (False, True) if self.role == "owner" else (False,)
-        for more in pages:
-            for row in self.admin_rows(self.role, more)[:-1]:
-                for label, action in row:
-                    if text in label.split("|"):
-                        return action
+        rows = self.admin_rows(self.role)
+        if self.role == "owner":
+            # Legacy reply buttons, excluding the inline-only Back/Collapse row.
+            rows.extend(self.admin_rows(self.role, more=True)[:-1])
+        for row in rows:
+            for label, action in row:
+                if text in label.split("|"):
+                    return action
 
     def panel(self, mode="", *a):
         owner = self.permanent(self.u)
@@ -668,8 +655,15 @@ class Admin(UI):
                 heading=True,
             )
         if mode == "more" and owner:
-            return self.admin_keyboard(
-                self.tr("Toplyte · Инструменты|Toplyte · Tools"), role, more=True
+            # Keep secondary tools inline so the keyboard toggle always opens
+            # the same short set of primary actions.
+            rows = self.admin_rows(role, more=True)
+            return self.say(
+                "Toplyte · Инструменты|Toplyte · Tools",
+                [button for row in rows for button in row],
+                grid=[len(row) for row in rows],
+                root=True,
+                heading=True,
             )
         if mode == "trial" and owner:
             return self.ask(
