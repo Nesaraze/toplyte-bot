@@ -23,6 +23,9 @@ TYPES = [
     "edited_business_message",
     "deleted_business_messages",
     "pre_checkout_query",
+    "edited_message",
+    "channel_post",
+    "edited_channel_post",
 ]
 
 
@@ -106,6 +109,13 @@ class Bot(Admin):
                     return self.business(k, x[key], i)
             if "pre_checkout_query" in x:
                 return self.checkout(x)
+            for key in ("message", "edited_message", "channel_post", "edited_channel_post"):
+                if key in x and x[key].get("chat", {}).get("type") in (
+                    "group",
+                    "supergroup",
+                    "channel",
+                ):
+                    return self.keyword_scan(x[key])
             cb = x.get("callback_query")
             m = (cb or x).get("message", {})
             u = (cb or m).get("from", {}).get("id")
@@ -717,7 +727,10 @@ class Bot(Admin):
                     and (a[0] != "notify" or j["c"])
                     and (not j["c"] or self.link(u) == j["c"])
                 ):
-                    if a[0] == "retry_media":
+                    if a[0] == "keyword_hit":
+                        self.keyword_hit(*a[1:])
+                        ok = True
+                    elif a[0] == "retry_media":
                         self.retry_media(*a[1:])
                         ok = True
                     elif a[0] == "news_delivery":

@@ -20,24 +20,75 @@ def test_keyword_panel_add_and_remove(b):
     assert b.val("select count(*) from keywords") == 0
 
 
-def test_keyword_scan_alerts_once_per_hour(b):
-    setup(b)
-    # Dialogs belong to user 1, so the tracked word is stored for u=1.
-    b.q("insert into keywords(u,word) values(1,'цена')")
-    event(b, text="Сколько стоит? ЦЕНА важна")
-    jobs = b.val("select count(*) from jobs")
-    assert jobs == 1
-    action = dec(b.val("select action from jobs"))
-    assert action[0] == "alert"
-    assert "цена" in action[1]
-    # A second match inside the dedup window must not spam admins.
-    b.clock[0] += 60
-    event(b, m=2, text="цена again")
-    assert b.val("select count(*) from jobs") == 1
-    # An hour later the alert fires again.
-    b.clock[0] += 3700
-    event(b, m=3, text="цена第三次")
-    assert b.val("select count(*) from jobs") == 2
+def test_keyword_scan_every_message_and_edit(b, monkeypatch):
+    monkeypatch.setenv("ADMIN_IDS", "1,3")
+    setup(b, 3)
+    b.q("insert into keywords(u,word) values(3,'цена'),(1,'цена')")
+    # event() also replays each update: only one job per matching word/update.
+    event(b, u=3, text="ЦЕНА | цена")
+    event(b, u=3, m=2, text="цена опять")
+    event(b, u=3, m=3, chat={"id": 1, "type": "private"}, text="цена", **{"from": {"id": 1}})
+    event(b, "edited_business_message", u=3, m=2, text="новая цена")
+    assert b.val("select count(*) from jobs where u=1") == 0
+    assert b.val("select count(*) from jobs where u=3 and c='3'") == 5  # includes edit notice
+    b.out.clear()
+    while b.work():
+        pass
+    hits = [kw["text"] for _, kw in b.out if "🔔" in kw.get("text", "")]
+    assert len(hits) == 4 and "ЦЕНА | цена" in hits[0]
+    assert not b.val("select count(*) from alerts where k like 'kw:%%'")
+
+
+def test_group_and_channel_keywords(b, monkeypatch):
+    from core import APIError
+
+    b.q("insert into keywords(u,word) values(3,'цена')")
+
+    def post(key="message", kind="group", **extra):
+        update = {
+            "update_id": next(b.ids),
+            key: {
+                "chat": {"type": kind, "id": -42, "title": "<shop>"},
+                "caption": "x" * 300 + "ЦЕНА",
+                **extra,
+            },
+        }
+        b.update(update)
+        b.update(update)
+
+    b.out.clear()
+    send = b.send
+
+    def member(method, **kw):
+        if method == "getChatMember":
+            assert kw == dict(chat_id=-42, user_id=3)
+            if status == "denied":
+                raise APIError(403, 5)
+            return {"status": status}
+        return send(method, **kw)
+
+    monkeypatch.setattr(b, "send", member)
+    status = "member"
+    post()
+    post("edited_message", "supergroup")
+    post("channel_post", "channel")
+    post("edited_channel_post", "channel")
+    post(has_protected_content=True)
+    while b.work():
+        pass
+    assert len(b.out) == 4
+    for _, kw in b.out:
+        assert kw["chat_id"] == 3 and "&lt;shop&gt;" in kw["text"] and "ЦЕНА" in kw["text"]
+    assert not b.val("select count(*) from msgs")
+    for denied_status in ("left", "denied", "restricted"):
+        status = denied_status
+        post()
+        assert b.work()
+        assert len(b.out) == 4 and not b.user(3)["muted"]
+    status = "member"
+    post()
+    b.q("delete from keywords")
+    assert b.work() and len(b.out) == 4
 
 
 def test_keyword_scan_ignores_untracked_words(b):

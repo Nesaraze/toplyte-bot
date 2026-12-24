@@ -250,7 +250,9 @@ def api(method, files=None, **args):
         else client.post(
             url,
             json=args,
-            timeout=5 if method in ("getChat", "getFile", "answerPreCheckoutQuery") else 35,
+            timeout=5
+            if method in ("getChat", "getChatMember", "getFile", "answerPreCheckoutQuery")
+            else 35,
         )
     )
     data = r.json()
@@ -348,27 +350,69 @@ class Store:
             ).rowcount
         return bool(added)
 
-    def keyword_scan(self, msg, body):
-        """Notify admins when a tracked word appears in a monitored chat."""
-        try:
-            words = self.q("select word from keywords where u=%s", msg["u"]).fetchall()
-            if not words:
+    def keyword_scan(self, message, *, owner=None, connection=None):
+        """Queue per-message matches, independent of the operational alert cooldown."""
+        text = message.get("text") or message.get("caption")
+        if not text or message.get("has_protected_content"):
+            return
+        chat = message["chat"]
+        if owner is None:
+            if chat["type"] not in ("group", "supergroup", "channel") or message.get(
+                "business_connection_id"
+            ):
                 return
-            text = dec(body)
-            if not text:
+            recipients = list(admin_ids(os.environ["ADMIN_IDS"]))
+        elif connection and self.permanent(owner):
+            recipients = [owner]
+        else:
+            return
+        label = chat.get("title") or " ".join(
+            filter(None, [chat.get("first_name"), chat.get("last_name")])
+        )
+        if chat.get("username"):
+            label += " @" + chat["username"]
+        low = text.lower()
+        for row in self.q("select u,id,word from keywords where u=any(%s)", recipients):
+            index = low.find(row["word"])
+            if index < 0:
+                continue
+            start = max(0, index - 80)
+            snippet = (
+                ("…" if start else "")
+                + text[start : start + 200]
+                + ("…" if len(text) > start + 200 else "")
+            )
+            self.job(
+                row["u"],
+                ["keyword_hit", row["id"], chat["id"], label.strip() or str(chat["id"]), snippet],
+                connection,
+            )
+
+    def keyword_hit(self, keyword_id, chat_id, label, snippet):
+        if not self.permanent(self.u):
+            return
+        word = self.val("select word from keywords where u=%s and id=%s", self.u, keyword_id)
+        if not word:
+            return
+        if self.delivery_link:
+            if self.link(self.u) != self.delivery_link or not self.allowed(self.u):
                 return
-            low = text.lower()
-            peer = dec(msg["who"]) or str(msg["p"])
-            for row in words:
-                if row["word"] in low:
-                    snippet = text[:200]
-                    self.alert(
-                        f"kw:{msg['u']}:{row['word']}",
-                        f"🔔 Слово «{row['word']}» в чате {peer}: {snippet}"
-                        f"|🔔 Keyword «{row['word']}» in chat {peer}: {snippet}",
-                    )
-        except Exception:
-            logger.exception("keyword scan failed")
+        else:
+            # Check membership on delivery, not in the update ingestion loop.
+            try:
+                member = self.send("getChatMember", chat_id=chat_id, user_id=self.u)
+            except APIError as exc:
+                # A group permission failure is not a block of the bot in DM.
+                if exc.args[0] in (400, 403):
+                    return
+                raise
+            if not member or not (
+                member.get("status") in ("creator", "administrator", "member")
+                or (member.get("status") == "restricted" and member.get("is_member"))
+            ):
+                return
+        title = self.tr(f"🔔 Слово «{word}»|🔔 Keyword «{word}»")
+        return self.say(f"{title}\n{label}\n\n{snippet}", raw=True, heading=True, root=True)
 
     def handle_key(self, name):
         import hmac
@@ -1009,7 +1053,13 @@ class Store:
                 notices.append(e)
             if e and k == "new":
                 self.drive_enqueue(msg, ts, body, blob, e)
-                self.keyword_scan(msg, body)
+            if e and k in ("new", "edit") and self.permanent(u):
+                # A failed optional alert must not roll back the archived event.
+                try:
+                    with self.con.transaction():
+                        self.keyword_scan(x, owner=u, connection=c)
+                except Exception:
+                    logger.exception("keyword scan failed")
             if e and saved:
                 # A caption edit may repeat the same media. Auto-send only
                 # the first captured attachment for this message.
