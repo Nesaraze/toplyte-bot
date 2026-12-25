@@ -966,15 +966,13 @@ def receive_payment(b, data):
 
 
 def monitor_wallet(b):
+    import monitoring
     from core import wallet_status
 
     state = wallet_status()
     if state != "ok":
         mark(b.con, "wallet_error")
-        b.alert(
-            "wallet",
-            "GOLD · PRIME недоступен. Новые счета приостановлены.|GOLD · PRIME offline. New invoices paused.",
-        )
+    monitoring.incident(b, "wallet", None if state == "ok" else state)
     if b.val("select 1 from health where k='prime_peer_error' and t>%s", now() - 3600):
         b.alert(
             "prime_peer",

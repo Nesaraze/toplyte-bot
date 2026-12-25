@@ -132,7 +132,7 @@ def test_external_mode(b, tmp_path, monkeypatch):
         patch("core.peer_user", side_effect=AssertionError),
     ):
         assert monitor_wallet(b) == "socket"
-        assert b.val("select 1 from alerts where k='wallet'")
+        assert not b.val("select 1 from alerts where k='wallet'")
         msg(b, 1, "/premium")
         assert not b.val("select 1 from orders")
         with socket.socket(socket.AF_UNIX) as s:

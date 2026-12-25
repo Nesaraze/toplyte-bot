@@ -1714,6 +1714,9 @@ class Admin(UI):
                 self.tr("В очереди · |Queued · ") + str(self.val("select count(*) from jobs")),
             ]
             for r in self.q("select * from health order by (k='update_error') desc"):
+                if r["k"] in ("incident_wallet", "incident_inventory"):
+                    lines.append(monitoring.incident_label(r, self.tr))
+                    continue
                 if r["k"] == "update_error" and r.get("detail"):
                     lines.append(
                         self.tr("Последняя ошибка обновления · |Last update error · ") + r["detail"]
