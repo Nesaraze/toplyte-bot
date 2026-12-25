@@ -280,11 +280,12 @@ class Store:
         self.send = send
         self.pay_send = None
 
-    def alert(self, key, message):
+    def alert(self, key, message, *, cooldown=3600):
         if self.val(
-            "insert into alerts values(%s,%s) on conflict(k) do update set at_time=excluded.at_time where alerts.at_time<=excluded.at_time-3600 returning k",
+            "insert into alerts values(%s,%s) on conflict(k) do update set at_time=excluded.at_time where alerts.at_time<=excluded.at_time-%s returning k",
             key,
             now(),
+            cooldown,
         ):
             for uid in admin_ids(os.environ["ADMIN_IDS"]):
                 if self.user(uid):

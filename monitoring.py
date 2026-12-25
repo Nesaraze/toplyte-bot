@@ -105,6 +105,130 @@ def size_label(n):
     return f"{n / 2**20:.1f} MiB"
 
 
+WALLET_REASONS = {
+    "socket": "Нет связи с локальным сокетом PRIME|Cannot reach the PRIME socket",
+    "service": "Служба кошелька недоступна или не подтверждён PID|Wallet service unavailable or PID unverified",
+    "conflict": "Процесс на сокете не совпадает с ожидаемым|Unexpected process on wallet socket",
+    "peer": "Не найден системный пользователь кошелька|Wallet service user not found",
+}
+
+
+def audit_reason(code):
+    reasons = {
+        "probe_not_prepared": "Нет пробного ZIP|Probe not prepared",
+        "changes_missing_probe_pending": "Нет Changes · ожидается загрузка пробы|Changes missing · probe pending",
+        "changes_missing_after_upload": "Не найдена Changes после загрузки|Changes not found after upload",
+        "no_receipt": "Нет подтверждения ZIP|No ZIP receipt",
+        "zip_hash_mismatch": "Не совпадает SHA-256|SHA-256 mismatch",
+        "zip_not_unique_or_missing": "ZIP отсутствует, дублируется или имеет неверный размер|Missing, duplicate or invalid ZIP size",
+        "TimeoutExpired": "Превышено время ожидания Drive|Drive request timed out",
+        "stale": "Нет свежего результата аудита более 30 минут|No fresh audit for over 30 minutes",
+        "incomplete": "Нет подтверждения проверки SHA-256|Missing SHA-256 verification",
+    }
+    if code.startswith("rclone_lsjson_"):
+        return f"Не удалось получить список ZIP ({code})|Cannot list ZIP files ({code})"
+    if code.startswith("rclone_cat_zip_"):
+        return f"Не удалось скачать ZIP для проверки ({code})|Cannot read ZIP for verification ({code})"
+    return reasons.get(code, f"Ошибка проверки ({code})|Audit failed ({code})")
+
+
+def incident(bot, key, reason, *, attempt=None, count=None):
+    """Keep only open incidents in health. Commit the transition and the jobs together."""
+    t = now()
+    wallet = key == "wallet"
+    name = "incident_" + key
+    with bot.con.transaction():
+        if not reason:
+            row = bot.one("select t,detail from health where k=%s for update", name)
+            if not row:
+                return
+            previous = json.loads(row["detail"])
+            if attempt is not None and attempt <= previous["attempt"]:
+                return  # A cached success predating a failed audit is not a recovery.
+            bot.q("delete from health where k=%s", name)
+            if previous["failures"] < 3:
+                return
+            minutes, seconds = divmod(max(0, t - row["t"]), 60)
+            hours, minutes = divmod(minutes, 60)
+            duration = f"{hours:02}:{minutes:02}:{seconds:02}"
+            if wallet:
+                ru, en = (
+                    "Связь с PRIME восстановлена. Проверка кошелька пройдена.",
+                    "PRIME connection restored. Wallet check passed.",
+                )
+            else:
+                ru, en = (
+                    "Аудит Drive восстановлен. SHA-256 последнего ZIP совпадает.",
+                    "Drive audit restored. Latest ZIP SHA-256 verified.",
+                )
+                if count is not None:
+                    ru += f" Файлов ZIP: {count}."
+                    en += f" ZIP files: {count}."
+            message = f"🟢 {ru}\nДлительность по проверкам: {duration}|🟢 {en}\nObserved duration: {duration}"
+            bot.alert(key + "_recovered", message, cooldown=0)
+            return
+
+        bot.q("insert into health(k,t,detail) values(%s,%s,'{}') on conflict do nothing", name, t)
+        row = bot.one("select t,detail from health where k=%s for update", name)
+        previous = json.loads(row["detail"])
+        # A failed inventory is read on every tick, but counts only once. Once
+        # overdue we independently check for a missing fresh report each minute.
+        if attempt is not None and attempt <= previous.get("attempt", -1):
+            return
+        if attempt is None and previous and t - previous["observed"] < 60:
+            return
+        failures = previous.get("failures", 0) + 1
+        detail = dict(
+            failures=failures,
+            observed=t,
+            attempt=attempt if attempt is not None else previous.get("attempt", -1),
+            reason=reason,
+        )
+        bot.q("update health set detail=%s where k=%s", json.dumps(detail), name)
+        if failures != 3:
+            return
+        if wallet:
+            ru, en = (
+                "GOLD · PRIME недоступен. Новые счета приостановлены.",
+                "GOLD · PRIME offline. New invoices paused.",
+            )
+            why = WALLET_REASONS.get(reason, "Ошибка связи с PRIME|PRIME connection error")
+        else:
+            ru, en = "Не удаётся подтвердить аудит ZIP: /gdrive", "Cannot verify ZIP audit: /gdrive"
+            why = audit_reason(reason)
+        why_ru, why_en = why.split("|")
+        start = stamp(row["t"])
+        message = f"🔴 {ru}\n3 проверки подряд · с {start}\n{why_ru}|🔴 {en}\n3 consecutive failures · since {start}\n{why_en}"
+        bot.alert(key, message, cooldown=0)
+
+
+def incident_label(row, tr):
+    info = json.loads(row["detail"])
+    reason = info["reason"]
+    if row["k"] == "incident_wallet":
+        title = "PRIME"
+        why = WALLET_REASONS.get(reason, "Ошибка связи с PRIME|PRIME connection error")
+    else:
+        title = "Drive ZIP"
+        why = audit_reason(reason)
+    return f"⚠️ {title} · {info['failures']} × · {stamp(row['t'])}\n{tr(why)}"
+
+
+def monitor_inventory(bot, inv):
+    attempt = inv.get("attempt") or inv.get("at")
+    if attempt and attempt > now():
+        incident(bot, "inventory", "incomplete")
+    elif (attempt and now() - attempt > 1800) or (not attempt and overdue(inv, 1800)):
+        incident(bot, "inventory", "stale")
+    elif inv.get("error"):
+        incident(bot, "inventory", inv.get("reason", "unknown"), attempt=attempt or 0)
+    elif attempt:
+        if inv.get("checked") and attempt <= inv.get("at", 0) <= now():
+            incident(bot, "inventory", None, attempt=attempt, count=inv.get("count"))
+        else:
+            incident(bot, "inventory", "incomplete", attempt=attempt)
+
+
 def inventory(tr):
     d = read("inventory")
     if not d:
@@ -113,18 +237,7 @@ def inventory(tr):
     if d.get("error") or not 0 <= now() - d.get("at", 0) <= 1800:
         lines.append(tr("⚠️ Проверка Drive неактуальна|⚠️ Drive audit overdue or failed"))
         if d.get("reason"):
-            lines.append(
-                tr(
-                    {
-                        "probe_not_prepared": "Нет пробного ZIP|Probe not prepared",
-                        "changes_missing_probe_pending": "Нет Changes · ожидается загрузка пробы|Changes missing · probe pending",
-                        "changes_missing_after_upload": "Не найдена Changes после загрузки|Changes not found after upload",
-                        "no_receipt": "Нет подтверждения ZIP|No ZIP receipt",
-                        "zip_hash_mismatch": "Не совпадает SHA-256|SHA-256 mismatch",
-                        "zip_not_unique_or_missing": "ZIP не найден или дублируется|Missing or duplicate ZIP",
-                    }.get(d["reason"], d["reason"])
-                )
-            )
+            lines.append(tr(audit_reason(d["reason"])))
     if "count" in d:
         lines.append(f"ZIP · {d['count']} · {size_label(d.get('size'))} · {stamp(d.get('at'))}")
         if d.get("checked"):
@@ -234,8 +347,7 @@ def notify(bot):
     if daily.get("error") and 0 <= now() - daily.get("attempt", 0) < 3600:
         bot.alert("daily_failed", "Ошибка суточного архива: /gdrive|Daily archive failed: /gdrive")
     inv = read("inventory")
-    if inv.get("error") or overdue(inv, 1800):
-        bot.alert("inventory", "Проверьте аудит ZIP: /gdrive|Check ZIP audit: /gdrive")
+    monitor_inventory(bot, inv)
     if "free" in inv:
         capacity("Drive", "Drive", inv["free"], inv.get("total"))
     if inv.get("count", 0) >= 10000:

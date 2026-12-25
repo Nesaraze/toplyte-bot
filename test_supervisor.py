@@ -322,3 +322,80 @@ def test_check_runs_both_probes_without_rotating_backups(state, monkeypatch, cap
     out = capsys.readouterr().out
     assert "secret" not in out and "PostgreSQL FAILED" in out and "Drive not verified" in out
     assert "Probe not prepared" in monitoring.inventory(lambda x: x.split("|")[-1])
+
+
+def incident_jobs(b):
+    from core import dec
+
+    return [dec(row["action"])[1] for row in b.q("select action from jobs where u=3 order by id")]
+
+
+def test_wallet_transitions(b, monkeypatch):
+    def check(state, delay=60, bot=b):
+        b.clock[0] += delay
+        monkeypatch.setattr("core.wallet_status", lambda: state)
+        main.monitor_wallet(bot)
+
+    check("socket")
+    assert b.val("select t from health where k='wallet_error'") == b.clock[0]
+    check("service")
+    check("ok")
+    assert not incident_jobs(b)
+    for cycle in range(2):
+        check("service")
+        check("service", 0)
+        check("socket")
+        assert len(incident_jobs(b)) == 2 * cycle
+        check("conflict", bot=main.Bot(b.con, b.name, b.send))
+        check("conflict", 360)
+        check("ok")
+        check("ok")
+    jobs = incident_jobs(b)
+    assert len(jobs) == 4
+    assert "🔴" in jobs[0] and "Unexpected process" in jobs[0]
+    assert "🟢" in jobs[1] and "00:09:00" in jobs[1]
+    assert "🔴" in jobs[2] and "🟢" in jobs[3]
+    assert not b.val("select 1 from health where k='incident_wallet'")
+    b.alert("other", "other")
+    b.alert("other", "other")
+    assert incident_jobs(b).count("other") == 1
+
+
+def test_audit_counts_distinct_attempts(b, state):
+    for name in ("minute.enabled", "ops.enabled"):
+        (state / name).touch()
+
+    def audit(**values):
+        ops.store(state / "inventory.json", dict(attempt=b.clock[0], **values))
+        monitoring.notify(b)
+
+    for i in range(3):
+        audit(error=True, reason="zip_hash_mismatch", at=b.clock[0] - 600, checked=b.clock[0] - 610)
+        for _ in range(10):
+            b.clock[0] += 60
+            monitoring.notify(b)
+        assert bool(b.val("select 1 from alerts where k='inventory'")) == (i == 2)
+    assert any("SHA-256 mismatch" in s for s in incident_jobs(b))
+    b.context(3)
+    b.manage("health")
+    assert "Drive ZIP · 3 ×" in str(b.out[-1])
+    monitoring.monitor_inventory(b, dict(at=b.clock[0] - 1200, checked=b.clock[0] - 1201))
+    audit(at=b.clock[0] - 600, checked=b.clock[0] - 620)
+    assert not b.val("select 1 from alerts where k='inventory_recovered'")
+    b.clock[0] += 60
+    audit(at=b.clock[0], checked=b.clock[0] - 620, count=168)
+    monitoring.notify(b)
+    recovered = [s for s in incident_jobs(b) if "Drive audit restored" in s]
+    assert len(recovered) == 1 and "168" in recovered[0] and "00:31:00" in recovered[0]
+
+
+def test_overdue_audit_and_recovery(b):
+    old = b.clock[0] - 1801
+    for _ in range(3):
+        monitoring.monitor_inventory(b, dict(at=old, attempt=old, checked=old))
+        b.clock[0] += 60
+    assert "over 30 minutes" in incident_jobs(b)[0]
+    monitoring.monitor_inventory(b, {})
+    assert len(incident_jobs(b)) == 1
+    monitoring.monitor_inventory(b, dict(at=b.clock[0], checked=old))
+    assert "00:03:00" in incident_jobs(b)[1]
