@@ -353,13 +353,12 @@ class Playback:
     def finish(self):
         report = dict(self.stats, at=int(time.time()), seconds=int(self.spent))
         try:
-            with tempfile.NamedTemporaryFile(dir=STATUS, mode="w") as tmp:
+            with tempfile.NamedTemporaryFile(dir=CACHE, mode="w") as tmp:
                 json.dump(report, tmp)
                 tmp.flush()
-                os.fchmod(tmp.fileno(), 0o640)
-                link = STATUS / ".media-ready"
+                link = CACHE / ".media-ready"
                 link.unlink(missing_ok=True)
                 os.link(tmp.name, link)
-                os.replace(link, STATUS / "media.json")
+                os.replace(link, CACHE / "media.json")
         except OSError:
             print("Archive media statistics unavailable")

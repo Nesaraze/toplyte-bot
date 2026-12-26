@@ -41,7 +41,8 @@ def overdue(d, seconds):
 
 def read(name):
     try:
-        with (drive_delta.ROOT / (name + ".json")).open("rb") as f:
+        folder = drive_delta.ROOT / "playback-cache" if name == "media" else drive_delta.ROOT
+        with (folder / (name + ".json")).open("rb") as f:
             data = json.loads(f.read(2048))
         if isinstance(data, dict):
             result = {}

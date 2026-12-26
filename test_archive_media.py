@@ -24,7 +24,7 @@ pytestmark = pytest.mark.unit
 def playback(tmp_path, monkeypatch):
     monkeypatch.setattr(media, "STATUS", tmp_path)
     monkeypatch.setattr(drive_delta, "ROOT", tmp_path)
-    monkeypatch.setattr(media, "CACHE", tmp_path / "cache")
+    monkeypatch.setattr(media, "CACHE", tmp_path / "playback-cache")
     media.CACHE.mkdir(mode=0o700)
     (tmp_path / "Media").mkdir()
     monkeypatch.setattr(media, "RESERVE", 0)
@@ -99,7 +99,8 @@ def test_errors_and_stats(tmp_path, playback, tools):
     playback.spent = media.MAX_SECONDS
     playback.prepare(tmp_path, event)
     playback.finish()
-    stats = json.loads((tmp_path / "media.json").read_text())
+    stats = json.loads((media.CACHE / "media.json").read_text())
+    assert not (tmp_path / "media.json").exists()
     assert stats["failed"] == stats["retries"] == stats["missing"] == stats["deferred"] == 1
     assert "3.bin" not in str(stats)
     assert "Ошибок · 1" in monitoring.playback_status(lambda s: s.split("|")[0])
@@ -159,6 +160,10 @@ RAW = (
 @pytest.fixture
 def host(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    tmp_path.chmod(0o750)
+    monkeypatch.setattr(
+        installer, "archive_account", lambda: (os.geteuid(), tmp_path.stat().st_gid)
+    )
     monkeypatch.setattr(installer, "trusted", Path.read_bytes)
     monkeypatch.setattr(installer, "atomic", lambda path, data, *args: path.write_bytes(data))
     for key in ["SCRIPT", "WORKER", "BACKUP", "SOURCE"]:
@@ -258,7 +263,7 @@ def test_safe_worker_upgrade(host, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Unknown playback helper"):
         installer.setup("install")
     installer.WORKER.write_bytes(b"prior")
-    monkeypatch.setattr(installer, "PREVIOUS_WORKER", hashlib.sha256(b"prior").hexdigest())
+    monkeypatch.setattr(installer, "PREVIOUS_WORKERS", {hashlib.sha256(b"prior").hexdigest()})
 
     def fail():
         raise subprocess.CalledProcessError(245, ["ffmpeg", "-f", "lavfi"])
@@ -268,8 +273,66 @@ def test_safe_worker_upgrade(host, tmp_path, monkeypatch):
         installer.setup("install")
     assert installer.WORKER.read_bytes() == b"prior" and installer.SCRIPT.read_text() == host
     assert not installer.BACKUP.exists()
-    monkeypatch.setattr(installer, "smoke", lambda: tmp_path / "cache")
+    monkeypatch.setattr(installer, "smoke", lambda: tmp_path / "playback-cache")
     installer.setup("check")
     assert installer.WORKER.read_bytes() == b"prior"
     installer.setup("install")
     assert installer.WORKER.read_bytes() == b"new"
+
+
+def test_cache_migrates_only_empty_private_directory(tmp_path, monkeypatch):
+    # Simulate a setgid root:toplytespy parent and the empty v26 cache.
+    tmp_path.chmod(0o2750)
+    cache = tmp_path / "playback-cache"
+    cache.mkdir()
+    cache.chmod(0o2700)
+    gid = tmp_path.stat().st_gid
+    uid = os.geteuid() + 1000
+    monkeypatch.setattr(installer, "archive_account", lambda: (uid, gid))
+    transfers = []
+    probes = []
+
+    def transfer(fd, user, group):
+        assert os.path.samestat(os.fstat(fd), cache.stat())
+        transfers.append((user, group))
+
+    monkeypatch.setattr(os, "fchown", transfer)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: probes.append(kw))
+    installer.configure_cache(cache, install=False)
+    assert not transfers and not probes
+    (cache / "private").write_text("do not transfer")
+    with pytest.raises(ValueError, match="Nonempty"):
+        installer.configure_cache(cache, install=True)
+    assert not transfers
+    (cache / "private").unlink()
+    installer.configure_cache(cache, install=True)
+    assert transfers == [(uid, gid)]
+    assert (
+        probes[0]["user"] == uid and probes[0]["group"] == gid and probes[0]["extra_groups"] == []
+    )
+    assert cache.stat().st_mode & 0o7777 == 0o700
+    assert tmp_path.stat().st_mode & 0o7777 == 0o2750
+
+
+def test_cache_rejects_unsafe_directories(tmp_path, host):
+    cache = tmp_path / "playback-cache"
+    cache.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="Unsafe"):
+        installer.configure_cache(cache, install=True)
+    cache.unlink()
+    cache.mkdir()
+    cache.chmod(0o755)
+    with pytest.raises(ValueError, match="Unsafe"):
+        installer.configure_cache(cache, install=True)
+    tmp_path.chmod(0o770)
+    with pytest.raises(ValueError, match="protected status"):
+        installer.configure_cache(cache, install=True)
+
+
+def test_private_processing_status(playback):
+    playback.finish()
+    playback.stats["failed"] = 3
+    playback.finish()
+    assert monitoring.read("media")["failed"] == 3
+    assert (media.CACHE / "media.json").stat().st_mode & 0o077 == 0
+    assert not (media.STATUS / "media.json").exists()

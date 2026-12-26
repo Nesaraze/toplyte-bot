@@ -4,6 +4,7 @@ import argparse
 import ast
 import hashlib
 import os
+import pwd
 import re
 import runpy
 import stat
@@ -20,7 +21,10 @@ SCRIPT = html["SCRIPT"]
 BACKUP = SCRIPT.with_name("spy-archive-drive.before-media")
 WORKER = SCRIPT.with_name("toplyte-archive-media.py")
 SOURCE = BASE / "archive_media.py"
-PREVIOUS_WORKER = "251087cd8c28987ae415d87f570eb79565c694ef55a421041ff703de57eddaf4"
+PREVIOUS_WORKERS = {
+    "251087cd8c28987ae415d87f570eb79565c694ef55a421041ff703de57eddaf4",  # #25
+    "eb692ff20be7adcae5a9d7670f6e4a28702be387a1d39c470e1a52dba79082b9",  # #26
+}
 
 
 def patch(source):
@@ -173,6 +177,72 @@ def require_root():
         raise ValueError("Run as root")
 
 
+def archive_account():
+    account = pwd.getpwnam("toplytespy")
+    if not account.pw_uid:
+        raise ValueError("Expected unprivileged toplytespy account")
+    return account.pw_uid, account.pw_gid
+
+
+def configure_cache(cache, install):
+    # v29 runs the Python writer via runuser, unlike the root-owned publisher.
+    uid, gid = archive_account()
+    parent = cache.parent.lstat()
+    if (
+        not stat.S_ISDIR(parent.st_mode)
+        or parent.st_uid != os.geteuid()
+        or parent.st_gid != gid
+        or parent.st_mode & 0o022
+        or not parent.st_mode & stat.S_IXGRP
+    ):
+        raise ValueError("Expected protected status directory accessible to toplytespy")
+    if not cache.exists() and not cache.is_symlink():
+        if not install:
+            return
+        cache.mkdir(mode=0o700)
+    info = cache.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid not in (uid, os.geteuid())
+        or stat.S_IMODE(info.st_mode) not in (0o700, 0o2700)
+    ):
+        raise ValueError("Unsafe playback cache")
+    # Never transfer existing private data or recursively change ownership.
+    if info.st_uid != uid and any(cache.iterdir()):
+        raise ValueError("Nonempty root playback cache; refusing ownership transfer")
+    if not install:
+        return
+    fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not os.path.samestat(info, os.fstat(fd)):
+            raise ValueError("Playback cache changed during installation")
+        if (info.st_uid, info.st_gid) != (uid, gid):
+            os.fchown(fd, uid, gid)
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    # Check actual traversal/write permissions before switching the worker.
+    credentials = dict(user=uid, group=gid, extra_groups=[]) if os.geteuid() != uid else {}
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                "import sys,tempfile; f=tempfile.NamedTemporaryFile(dir=sys.argv[1]); f.close()",
+                str(cache),
+            ],
+            **credentials,
+            cwd="/",
+            env={"PATH": "/usr/bin:/bin"},
+            timeout=10,
+            check=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except subprocess.SubprocessError as exc:
+        raise ValueError("Playback cache write test failed for toplytespy") from exc
+
+
 def setup(action):
     require_root()
     current = trusted(SCRIPT)
@@ -200,7 +270,7 @@ def setup(action):
         installed = trusted(WORKER) if WORKER.exists() or WORKER.is_symlink() else None
         if (
             installed not in (None, worker)
-            and hashlib.sha256(installed).hexdigest() != PREVIOUS_WORKER
+            and hashlib.sha256(installed).hexdigest() not in PREVIOUS_WORKERS
         ):
             raise ValueError("Unknown playback helper")
         try:
@@ -218,18 +288,9 @@ def setup(action):
             ) from None
         except (subprocess.SubprocessError, KeyError, ValueError) as exc:
             raise ValueError("FFmpeg/FFprobe self-test failed: " + type(exc).__name__) from None
-        if cache.is_symlink() or (
-            cache.exists()
-            and (
-                not cache.is_dir()
-                or cache.stat().st_uid != os.geteuid()
-                or cache.stat().st_mode & 0o077
-            )
-        ):
-            raise ValueError("Unsafe playback cache")
+        configure_cache(cache, install=action == "install")
         if action == "check":
             return
-        cache.mkdir(mode=0o700, exist_ok=True)
         if not saved:
             atomic(BACKUP, original, 0o600, info.st_gid)
         if installed != worker:
