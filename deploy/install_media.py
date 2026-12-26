@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import hashlib
 import os
 import re
 import runpy
@@ -19,6 +20,7 @@ SCRIPT = html["SCRIPT"]
 BACKUP = SCRIPT.with_name("spy-archive-drive.before-media")
 WORKER = SCRIPT.with_name("toplyte-archive-media.py")
 SOURCE = BASE / "archive_media.py"
+PREVIOUS_WORKER = "251087cd8c28987ae415d87f570eb79565c694ef55a421041ff703de57eddaf4"
 
 
 def patch(source):
@@ -133,10 +135,14 @@ def smoke():
                     "-nostdin",
                     "-f",
                     "lavfi",
+                    "-threads",
+                    "1",
                     "-i",
                     "color=size=64x64:duration=0.4",
                     "-f",
                     "lavfi",
+                    "-threads",
+                    "1",
                     "-i",
                     "anullsrc",
                     "-t",
@@ -191,11 +197,25 @@ def setup(action):
             raise ValueError("No media backup")
     else:
         worker = trusted(SOURCE)
-        installed = WORKER.exists() or WORKER.is_symlink()
-        if installed and trusted(WORKER) != worker:
+        installed = trusted(WORKER) if WORKER.exists() or WORKER.is_symlink() else None
+        if (
+            installed not in (None, worker)
+            and hashlib.sha256(installed).hexdigest() != PREVIOUS_WORKER
+        ):
             raise ValueError("Unknown playback helper")
         try:
             cache = smoke()
+        except subprocess.CalledProcessError as exc:
+            stage = (
+                "test MP4"
+                if "lavfi" in exc.cmd
+                else "media probe"
+                if "-show_entries" in exc.cmd
+                else "media conversion/decoding"
+            )
+            raise ValueError(
+                f"FFmpeg/FFprobe self-test failed: {stage}, exit {exc.returncode}"
+            ) from None
         except (subprocess.SubprocessError, KeyError, ValueError) as exc:
             raise ValueError("FFmpeg/FFprobe self-test failed: " + type(exc).__name__) from None
         if cache.is_symlink() or (
@@ -212,7 +232,10 @@ def setup(action):
         cache.mkdir(mode=0o700, exist_ok=True)
         if not saved:
             atomic(BACKUP, original, 0o600, info.st_gid)
-        if not installed:
+        if installed != worker:
+            latest = trusted(WORKER) if WORKER.exists() or WORKER.is_symlink() else None
+            if latest != installed:
+                raise ValueError("Concurrent change to playback helper")
             atomic(WORKER, worker, 0o644, info.st_gid)
     if current != target:
         if trusted(SCRIPT) != current:
