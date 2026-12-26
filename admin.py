@@ -262,71 +262,7 @@ class Admin(UI):
                     "select u from handles where digest=%s", self.handle_key(s.lstrip("@"))
                 )
             )
-            account = self.user(uid) if uid else None
-            if not account:
-                return self.say(
-                    "Не найден. Попросите пользователя открыть /start.|Not found. Ask them to open /start."
-                )
-            trial = self.trial_grant(uid)
-            details = [
-                self.tr("Пользователь · |User · ") + str(uid),
-                "GOLD · " + self.gold_status(uid),
-                self.tr("Первое подключение · |First connection · ") + date(account["trial"]),
-            ]
-            if trial:
-                details.append(
-                    self.tr("Пробный выдан · |Trial granted · ")
-                    + date(trial["t"])
-                    + f" · {trial['d'] // D}"
-                    + self.tr(" дн.| days")
-                )
-            else:
-                details.append(self.tr("Пробный не выдавался|No trial grant"))
-            other = self.one(
-                "select id,t,d from grants where u=%s and id<>%s and revoked is null order by t desc,id desc limit 1",
-                uid,
-                f"trial{uid}",
-            )
-            if other:
-                kinds = {
-                    "gift:": "Подарок|Gift",
-                    "manual": "Вручную|Manual",
-                    "promo:": "Промокод|Promo",
-                    "ref": "Реферал|Referral",
-                    "pay": "Оплата или подарок|Payment or gift",
-                }
-                kind = next(
-                    (label for prefix, label in kinds.items() if other["id"].startswith(prefix)),
-                    "Начисление|Grant",
-                )
-                details.append(
-                    self.tr("Последний бонус или покупка|Last bonus or purchase")
-                    + "\n"
-                    + self.tr(kind)
-                    + " · "
-                    + date(other["t"])
-                    + f" · {other['d'] // D}"
-                    + self.tr(" дн.| days")
-                )
-            if account["blocked"]:
-                details.append(self.tr("Заблокирован|Blocked"))
-            return self.say(
-                "\n".join(details),
-                [
-                    ("🎁 Подарить GOLD|🎁 Gift GOLD", ["admin", "gift_choose", uid]),
-                    (
-                        "Снять блокировку|Unblock",
-                        ["admin", "preview", "access", f"{uid}/unblock/0/admin"],
-                    )
-                    if account["blocked"]
-                    else (
-                        "Заблокировать на неделю|Block for a week",
-                        ["admin", "preview", "access", f"{uid}/block/7/admin"],
-                    ),
-                ],
-                raw=True,
-                heading=True,
-            )
+            return self._user_card(uid)
         if mode == "code" and re.fullmatch("[a-zA-Z0-9_-]{2,32}", s):
             return self.ask(
                 "wizard_percent",
@@ -963,21 +899,233 @@ class Admin(UI):
                 heading=True,
             )
 
+    def _account_label(self, uid, username):
+        return f"{uid} · " + (
+            "@" + dec(username) if username else self.tr("нет @username|no username")
+        )
+
+    def _user_card(self, uid, directory_page=0, parent=None, referral_page=0):
+        account = self.one(
+            """select u.*, h.username, s.username sponsor_name, r.until_t,
+                   exists(select from links l where l.u=u.u and l.active) connected,
+                   (select count(*) from tickets t where t.u=u.u and not t.closed) tickets
+               from users u left join handles h using(u)
+               left join handles s on s.u=u.sponsor left join restrictions r on r.u=u.u
+               where u.u=%s""",
+            uid,
+        )
+        if not account:
+            return self.say(
+                "Не найден. Попросите пользователя открыть /start.|Not found. Ask them to open /start."
+            )
+        self.back = (
+            ["admin", "invitees", parent, referral_page, directory_page]
+            if parent
+            else ["admin", "section", "people", directory_page]
+        )
+        paid = self.one(
+            """select count(*) filter(where refund is null) n,
+                coalesce(sum(stars) filter(where refund is null),0) stars,
+                max(t) filter(where refund is null) latest, count(refund) refunds
+                from payments where u=%s""",
+            uid,
+        )
+        refs = self.one(
+            """select count(*) n,count(i.trial) linked,
+                count(*) filter(where exists(select from payments p where p.u=i.u and p.refund is null)) paid,
+                coalesce(sum(g.d) filter(where g.revoked is null),0) bonus
+                from users i left join grants g on g.id='ref'||i.u and g.u=i.sponsor
+                where i.sponsor=%s""",
+            uid,
+        )
+        sponsor = account["sponsor"]
+        source = (
+            self.tr("Кампания · |Campaign · ") + account["src"]
+            if account["src"]
+            else self.tr("Без метки|Unattributed")
+        )
+        if sponsor:
+            source = self.tr("Пригласил · |Invited by · ") + self._account_label(
+                sponsor, account["sponsor_name"]
+            )
+        details = [
+            self.tr("👤 Пользователь · |👤 User · ")
+            + self._account_label(uid, account["username"]),
+            self.tr("Регистрация · |Joined · ") + date(account["joined"]),
+            self.tr("Язык бота · |Bot language · ") + (account["lang"] or "—").upper(),
+            source,
+            self.tr(
+                "Подключение · активно|Connection · active"
+                if account["connected"]
+                else "Подключение · нет|Connection · offline"
+            ),
+            self.tr("Первое подключение · |First connection · ") + date(account["trial"]),
+        ]
+        if account["blocked"]:
+            details.append(
+                self.tr("⛔ Заблокирован|⛔ Blocked")
+                + (self.tr(" до | until ") + date(account["until_t"]) if account["until_t"] else "")
+            )
+        if account["muted"]:
+            details.append(self.tr("Уведомления приостановлены|Notifications paused"))
+        details += [
+            self.tr("Открытые обращения · |Open tickets · ") + str(account["tickets"]),
+            "",
+            "⭐ GOLD · " + self.gold_status(uid),
+        ]
+        trial = self.trial_grant(uid)
+        if trial:
+            details.append(
+                self.tr("Пробный выдан · |Trial granted · ")
+                + date(trial["t"])
+                + f" · {trial['d'] // D}"
+                + self.tr(" дн.| days")
+            )
+        else:
+            details.append(self.tr("Пробный не выдавался|No trial grant"))
+        other = self.one(
+            "select id,t,d from grants where u=%s and id<>%s and revoked is null order by t desc,id desc limit 1",
+            uid,
+            f"trial{uid}",
+        )
+        if other:
+            kinds = {
+                "gift:": "Подарок|Gift",
+                "manual": "Вручную|Manual",
+                "promo:": "Промокод|Promo",
+                "ref": "Реферал|Referral",
+                "pay": "Оплата или подарок|Payment or gift",
+            }
+            kind = next(
+                (label for prefix, label in kinds.items() if other["id"].startswith(prefix)),
+                "Начисление|Grant",
+            )
+            details.append(
+                self.tr("Последний бонус или покупка|Last bonus or purchase")
+                + "\n"
+                + self.tr(kind)
+                + " · "
+                + date(other["t"])
+                + f" · {other['d'] // D}"
+                + self.tr(" дн.| days")
+            )
+        details.append(
+            self.tr("Оплаты без возвратов · |Non-refunded payments · ")
+            + f"{paid['n']} · {paid['stars']} ⭐"
+        )
+        if paid["latest"]:
+            details.append(self.tr("Последняя оплата · |Last payment · ") + date(paid["latest"]))
+        if paid["refunds"]:
+            details.append(self.tr("Возвраты · |Refunds · ") + str(paid["refunds"]))
+        details += [
+            "",
+            self.tr("👥 Приглашено · |👥 Invited · ") + str(refs["n"]),
+            self.tr("Подключались · |Ever connected · ")
+            + str(refs["linked"])
+            + self.tr(" · Оплатили · | · Paid · ")
+            + str(refs["paid"]),
+            self.tr("Бонус за приглашения · |Referral bonus · ")
+            + str(refs["bonus"] // D)
+            + self.tr(" дн.| days"),
+        ]
+        keys = [("👥 Кого пригласил|👥 Invitees", ["admin", "invitees", uid, 0, directory_page])]
+        if sponsor:
+            keys.append(
+                ("👤 Кто пригласил|👤 Invited by", ["admin", "person", sponsor, directory_page])
+            )
+        keys.extend(
+            [
+                ("🎁 Подарить GOLD|🎁 Gift GOLD", ["admin", "gift_choose", uid]),
+                (
+                    "Снять блокировку|Unblock",
+                    ["admin", "preview", "access", f"{uid}/unblock/0/admin"],
+                )
+                if account["blocked"]
+                else (
+                    "Заблокировать на неделю|Block for a week",
+                    ["admin", "preview", "access", f"{uid}/block/7/admin"],
+                ),
+            ]
+        )
+        return self.say("\n".join(details), keys, raw=True, heading=True)
+
+    def _invitees(self, uid, page, directory_page):
+        if not self.user(uid):
+            return self.show("stale")
+        self.back = ["admin", "person", uid, directory_page]
+        size = 8
+        total = self.val("select count(*) from users where sponsor=%s", uid)
+        page = min(max(0, page), max(0, (total - 1) // size))
+        rows = self.q(
+            """select i.u,i.joined,i.trial,h.username,g.d,g.revoked,
+                    exists(select from links l where l.u=i.u and l.active) connected,
+                    exists(select from payments p where p.u=i.u and p.refund is null) paid
+                from users i left join handles h using(u)
+                left join grants g on g.id='ref'||i.u and g.u=i.sponsor
+                where i.sponsor=%s order by i.joined desc nulls last,i.u desc limit %s offset %s""",
+            uid,
+            size,
+            page * size,
+        )
+        lines = [self.tr("👥 Приглашённые · |👥 Invitees · ") + f"{uid} · {total}"]
+        if total:
+            lines.append(
+                self.tr(
+                    "Нажмите номер для карточки. Бонусы указаны для пригласившего.|Tap a number for details. Bonuses go to the inviter."
+                )
+            )
+        else:
+            lines.append(
+                self.tr(
+                    "По этой ссылке ещё никто не зарегистрировался.|No sign-ups via this link yet."
+                )
+            )
+        keys = []
+        for index, row in enumerate(rows, 1):
+            label = self._account_label(row["u"], row["username"])
+            if row["connected"]:
+                link = self.tr("подключён|connected")
+            elif row["trial"]:
+                link = self.tr("отключён|disconnected")
+            else:
+                link = self.tr("не подключался|never connected")
+            payment = self.tr("оплатил|paid" if row["paid"] else "нет оплат|no payment")
+            if row["revoked"] is not None:
+                bonus = self.tr("бонус отозван|bonus revoked")
+            elif row["d"]:
+                bonus = f"+{row['d'] // D}" + self.tr(" дн.| days")
+            else:
+                bonus = self.tr("без бонуса|no bonus")
+            lines += ["", f"{index}. {label}", date(row["joined"]), f"{link} · {payment} · {bonus}"]
+            keys.append((str(index), ["admin", "person", row["u"], directory_page, uid, page]))
+        grid = [min(4, len(keys) - n) for n in range(0, len(keys), 4)]
+        if total > size:
+            lines.append(f"\n{page + 1} / {(total + size - 1) // size}")
+            if page:
+                keys.append(("←", ["admin", "invitees", uid, page - 1, directory_page]))
+            if (page + 1) * size < total:
+                keys.append(("→", ["admin", "invitees", uid, page + 1, directory_page]))
+            grid.append(2)
+        return self.say("\n".join(lines), keys, raw=True, heading=True, grid=grid)
+
     def user_directory(self, page, keys):
         size = 25
         total = self.val("select count(*) from users")
         page = min(max(0, page), max(0, (total - 1) // size))
         rows = list(
             self.q(
-                """select u, digest, username from users left join handles using(u)
-               order by joined desc, u desc limit %s offset %s""",
+                """select u, digest, username, invited from users left join handles using(u)
+                   left join (select sponsor as u, count(*) invited from users
+                              where sponsor is not null group by sponsor) refs using(u)
+                   order by joined desc, u desc limit %s offset %s""",
                 size,
                 page * size,
             )
         )
         lines = [self.tr("👥 Пользователи|👥 Users") + f" · {total}", ""]
         deadline = time.monotonic() + 3
-        for row in rows:
+        cards = []
+        for index, row in enumerate(rows, 1):
             uid = row["u"]
             handle = dec(row["username"]) if row["username"] else None
             if row["digest"] and not handle and time.monotonic() < deadline:
@@ -999,7 +1147,17 @@ class Admin(UI):
                 if handle
                 else self.tr("нет данных|unknown" if row["digest"] else "без username|no username")
             )
-            lines.append(f"{uid} · {label}")
+            invited = f" · 👥 {row['invited']}" if row["invited"] else ""
+            lines.append(f"{index}. {uid} · {label}{invited}")
+            cards.append((str(index), ["admin", "person", uid, page]))
+        lines.extend(
+            [
+                "",
+                self.tr(
+                    "Нажмите номер для карточки. 👥 — приглашено.|Tap a number for details. 👥 = invitees."
+                ),
+            ]
+        )
         nav = []
         if page:
             nav.append(("←", ["admin", "section", "people", page - 1]))
@@ -1009,10 +1167,12 @@ class Admin(UI):
             lines.append(f"\n{page + 1} / {(total + size - 1) // size}")
         return self.say(
             "\n".join(lines),
-            nav + keys,
+            cards + nav + keys,
             raw=True,
             heading=True,
-            grid=([len(nav)] if nav else []) + [2, 2],
+            grid=[min(5, len(cards) - n) for n in range(0, len(cards), 5)]
+            + ([len(nav)] if nav else [])
+            + [2, 2],
         )
 
     def manage(self, mode="", *a):
@@ -1042,6 +1202,10 @@ class Admin(UI):
             "ads": ("📣 Рассылки|📣 Campaigns", "campaign broadcast batch"),
             "support": ("💬 Поддержка|💬 Support", "reply"),
         }
+        if mode == "person":
+            return self._user_card(*a)
+        if mode == "invitees":
+            return self._invitees(*a)
         if mode == "versions":
             return self.say(
                 "Версия интерфейса\n\nМожно вернуть меню и тарифы v19. Платежи, подарки и данные останутся в новой системе.|Interface version\n\nRestore v19 navigation and pricing screens while keeping payments and gifts safe.",
@@ -1765,16 +1929,7 @@ class Admin(UI):
             if k == "plan" and len(fields) == 4:
                 s = "0/" + s
             if k == "card":
-                u = int(s)
-                r = self.user(u)
-                if not r:
-                    return self.show("stale")
-                return self.say(
-                    f"{u} · {r['lang']} · "
-                    + self.access_label(u)
-                    + self.tr(" · заблокирован| · blocked" if r["blocked"] else " · OK"),
-                    raw=True,
-                )
+                return self._user_card(int(s))
             view = s
             if k in STEPS and len(fields) == len(STEPS[k]):
                 view = "\n".join(
