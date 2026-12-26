@@ -14,6 +14,8 @@ from cryptography.fernet import Fernet
 from psycopg.rows import dict_row
 
 D = 86400
+REF_CONNECT, REF_WELCOME, REF_PAY = 2, 1, 7
+REF_STEP, REF_MONTH = 10, 30
 LOCAL = timezone(timedelta(hours=3), "UTC+3")
 POL = "2"
 logger = logging.getLogger("core")
@@ -503,17 +505,107 @@ class Store:
             days * D,
         )
 
-    def reward(self, u, trigger, charge=None):
-        s = self.user(u)["sponsor"]
-        cfg = self.one("select * from referral where id=1 for update")
-        if not s or cfg["trigger_name"] != trigger or not cfg["days"]:
+    def referral_totals(self, uid):
+        # Count people, not invoices. Only first payments awarded under the
+        # combined rules advance milestones, even when the mode is changed.
+        return self.one(
+            """select count(*) n, count(trial) linked,
+                count(*) filter(where exists(select from payments p where p.u=i.u and p.refund is null)) paid,
+                (select coalesce(sum(d),0) from grants where u=%s and id like 'ref%%' and revoked is null) bonus,
+                (select count(*) from grants where u=%s and id like 'ref:pay:%%' and revoked is null) qualified
+                from users i where i.sponsor=%s""",
+            uid,
+            uid,
+            uid,
+        )
+
+    def _ref_grant(self, uid, key, kind, days):
+        if self.grant(uid, key, days):
+            self.job(uid, ["ref_notice", kind, days])
+            return True
+        return False
+
+    def _ref_milestone(self, sponsor, refund=False):
+        # Called with the sponsor row locked. Only the boundary crossed by
+        # this payment/refund can change. Reuse the original grant when a
+        # threshold is regained: never mint another month for the same tier.
+        count = self.val(
+            "select count(*) from grants where u=%s and id like 'ref:pay:%%' and revoked is null",
+            sponsor,
+        )
+        boundary = count + int(refund)
+        if not boundary or boundary % REF_STEP:
             return
-        if self.val("select count(*) from rewards where u=%s", s) >= cfg["cap"]:
+        key = f"ref:tier:{sponsor}:{boundary}"
+        if refund:
+            if self.val(
+                "update grants set revoked=%s where id=%s and revoked is null returning id",
+                now(),
+                key,
+            ):
+                self.job(sponsor, ["ref_notice", "tier", -REF_MONTH])
+        elif not self._ref_grant(sponsor, key, "tier", REF_MONTH):
+            if self.val(
+                "update grants set revoked=null where id=%s and revoked is not null returning id",
+                key,
+            ):
+                self.job(sponsor, ["ref_notice", "restored", REF_MONTH])
+
+    def _refund_referral(self, charge):
+        # The program may have changed since the purchase. Reverse the grant
+        # associated with this charge only, independently of current settings.
+        key = "ref:pay:" + charge
+        sponsor = self.val("select u from grants where id=%s and revoked is null", key)
+        if sponsor:
+            self.lock(sponsor)
+            if self.val(
+                "update grants set revoked=%s where id=%s and revoked is null returning id",
+                now(),
+                key,
+            ):
+                self.job(sponsor, ["ref_notice", "pay", -REF_PAY])
+                self._ref_milestone(sponsor, refund=True)
+
+    def reward(self, u, trigger, charge=None):
+        sponsor = self.user(u)["sponsor"]
+        if not sponsor or sponsor == u:
+            return
+        cfg = self.one("select * from referral where id=1")
+        if not cfg["days"] or cfg["trigger_name"] not in (trigger, "combined"):
+            return
+        # The invitee is already locked by connect/payment. Serialize rewards
+        # per inviter rather than locking all inviters behind one config row.
+        self.lock(sponsor)
+        if cfg["trigger_name"] == "combined":
+            if trigger == "connect":
+                self._ref_grant(sponsor, f"ref:connect:{u}", "connect", REF_CONNECT)
+                self._ref_grant(u, f"welcome:{u}", "welcome", REF_WELCOME)
+            elif (
+                trigger == "pay"
+                and charge
+                and not self.val(
+                    "select 1 from payments where u=%s and charge<>%s limit 1", u, charge
+                )
+            ):
+                if self._ref_grant(sponsor, "ref:pay:" + charge, "pay", REF_PAY):
+                    self._ref_milestone(sponsor)
+            return
+        # A refund followed by switching to the legacy payment mode must
+        # not award the same buyer a second first-payment bonus.
+        if trigger == "pay" and self.val(
+            "select 1 from payments p join grants g on g.id='ref:pay:'||p.charge where p.u=%s limit 1",
+            u,
+        ):
+            return
+        if self.val("select count(*) from rewards where u=%s", sponsor) >= cfg["cap"]:
             return
         if self.val(
-            "insert into rewards values(%s,%s,%s) on conflict do nothing returning u", u, s, charge
+            "insert into rewards values(%s,%s,%s) on conflict do nothing returning u",
+            u,
+            sponsor,
+            charge,
         ):
-            self.grant(s, "ref" + str(u), cfg["days"])
+            self._ref_grant(sponsor, "ref" + str(u), trigger, cfg["days"])
 
     def trial_grant(self, u):
         # The connection ID may change; even expired grants belong to the account.
@@ -1192,6 +1284,7 @@ class Store:
                 "pay" + charge,
                 charge,
             )
+            self._refund_referral(charge)
             self.q("update orders set status='refund' where id=%s", o["id"])
             self.job(u, ["premium"])
             return True
