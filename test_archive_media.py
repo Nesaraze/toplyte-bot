@@ -1,5 +1,7 @@
 """Archive playback tests: synthetic AV, no network, DB records or system services."""
 
+import hashlib
+import io
 import json
 import os
 import shutil
@@ -154,7 +156,8 @@ RAW = (
 )
 
 
-def test_patched_export_and_rollback(tmp_path, monkeypatch, tools):
+@pytest.fixture
+def host(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(installer, "trusted", Path.read_bytes)
     monkeypatch.setattr(installer, "atomic", lambda path, data, *args: path.write_bytes(data))
@@ -165,6 +168,12 @@ def test_patched_export_and_rollback(tmp_path, monkeypatch, tools):
     installer.html["BACKUP"].write_text(RAW)
     initial = installer.html["patch"](RAW)
     installer.SCRIPT.write_text(initial)
+    monkeypatch.setattr(installer, "require_root", lambda: None)
+    return initial
+
+
+def test_patched_export_and_rollback(tmp_path, host, tools):
+    initial = host
     installer.SOURCE.write_text(
         Path(media.__file__)
         .read_text()
@@ -172,8 +181,6 @@ def test_patched_export_and_rollback(tmp_path, monkeypatch, tools):
         .replace("/usr/bin/ffprobe", media.FFPROBE)
         .replace("/usr/bin/ffmpeg", media.FFMPEG)
     )
-    # Smoke test executes real codecs, without requesting root in the test runner.
-    monkeypatch.setattr(installer, "require_root", lambda: None)
     installer.setup("check")
     assert not installer.WORKER.exists()
     installer.setup("install")
@@ -221,3 +228,48 @@ def test_retry_then_publish(tmp_path, playback, monkeypatch):
     assert (tmp_path / "Media/Originals/4.mp4").read_bytes() == b"raw"
     assert playback.stats["retries"] == playback.stats["converted"] == 1
     assert not playback.stats["failed"]
+
+
+def test_smoke_and_runtime_resource_limits(monkeypatch):
+    calls = []
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {7, 9})
+    monkeypatch.setattr(subprocess, "run", lambda args, **opts: calls.append((args, opts)))
+    for args in (
+        [media.FFMPEG, "-f", "lavfi"],
+        [media.FFMPEG, "-i", "/proc/self/fd/0"],
+        [media.FFPROBE],
+    ):
+        media.run(args, io.BytesIO(), io.BytesIO(), 10)
+    for command, opts in calls:
+        start = command.index("/usr/bin/taskset")
+        assert command[start + 1 : start + 3] == ["-c", "7"]
+        assert "--as=805306368" in command and opts["env"]["MALLOC_ARENA_MAX"] == "1"
+        if media.FFMPEG in command:
+            for flag in ["-filter_threads", "-filter_complex_threads"]:
+                assert command[command.index(flag) + 1] == "1"
+        else:
+            assert "-filter_threads" not in command
+
+
+def test_safe_worker_upgrade(host, tmp_path, monkeypatch):
+    installer.SOURCE.write_bytes(b"new")
+    installer.WORKER.write_bytes(b"foreign")
+    with pytest.raises(ValueError, match="Unknown playback helper"):
+        installer.setup("install")
+    installer.WORKER.write_bytes(b"prior")
+    monkeypatch.setattr(installer, "PREVIOUS_WORKER", hashlib.sha256(b"prior").hexdigest())
+
+    def fail():
+        raise subprocess.CalledProcessError(245, ["ffmpeg", "-f", "lavfi"])
+
+    monkeypatch.setattr(installer, "smoke", fail)
+    with pytest.raises(ValueError, match="test MP4, exit 245"):
+        installer.setup("install")
+    assert installer.WORKER.read_bytes() == b"prior" and installer.SCRIPT.read_text() == host
+    assert not installer.BACKUP.exists()
+    monkeypatch.setattr(installer, "smoke", lambda: tmp_path / "cache")
+    installer.setup("check")
+    assert installer.WORKER.read_bytes() == b"prior"
+    installer.setup("install")
+    assert installer.WORKER.read_bytes() == b"new"

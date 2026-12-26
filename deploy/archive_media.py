@@ -48,6 +48,11 @@ def run(args, source, output, timeout):
         opts = dict(user=account.pw_uid, group=account.pw_gid, extra_groups=[])
         for stream in (source, output):
             os.fchown(stream.fileno(), account.pw_uid, account.pw_gid)
+    # FFmpeg can size independent lavfi pools from the CPU affinity mask,
+    # even with -threads 1 on an encoder. Use one CPU allowed to this service.
+    cpu = str(min(os.sched_getaffinity(0)))
+    if args[0] == FFMPEG:
+        args = [FFMPEG, "-filter_threads", "1", "-filter_complex_threads", "1", *args[1:]]
     source.seek(0)
     output.seek(0)
     output.truncate()
@@ -56,6 +61,9 @@ def run(args, source, output, timeout):
             "/usr/bin/nice",
             "-n",
             "15",
+            "/usr/bin/taskset",
+            "-c",
+            cpu,
             "/usr/bin/prlimit",
             "--as=805306368",
             f"--fsize={MAX_OUTPUT}",
@@ -68,7 +76,13 @@ def run(args, source, output, timeout):
         timeout=timeout,
         check=True,
         cwd="/",
-        env={"PATH": "/usr/bin:/bin", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
+        env={
+            "PATH": "/usr/bin:/bin",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            # Per-thread glibc arenas can exhaust RLIMIT_AS despite low RSS.
+            "MALLOC_ARENA_MAX": "1",
+        },
         **opts,
     )
     output.seek(0)
@@ -82,6 +96,8 @@ def probe(stream):
                 "-v",
                 "error",
                 *INPUT,
+                "-threads",
+                "1",
                 "-show_entries",
                 "format=duration:stream=codec_type,codec_name,pix_fmt,width,height,profile",
                 "-of",
@@ -117,8 +133,6 @@ def convert(file, voice, target, force=False):
             "error",
             "-nostdin",
             "-xerror",
-            "-filter_threads",
-            "1",
             "-threads",
             "1",
             *INPUT,
@@ -199,7 +213,7 @@ def convert(file, voice, target, force=False):
         ):
             raise ValueError("video")
         # Decode the entire result, not just its container header.
-        run([*base, "-map", "0", "-f", "null", "-"], dst, check, 45)
+        run([*base, "-map", "0", "-threads", "1", "-f", "null", "-"], dst, check, 45)
         dst.seek(0)
         with target.open("xb") as result:
             shutil.copyfileobj(dst, result)
