@@ -133,7 +133,8 @@ class Archive(Store):
                 if not self.send_saved(kind, ref):
                     return
             else:
-                self.send(MEDIA[kind][0], chat_id=self.u, protect_content=True, **{kind: ref})
+                # Ordinary Telegram references need no additional bot-side restriction.
+                self.send(MEDIA[kind][0], chat_id=self.u, **{kind: ref})
             self.q("update events set media_sent=true where id=%s", row["id"])
         except APIError as exc:
             if exc.args[0] != 400:

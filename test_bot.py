@@ -734,6 +734,7 @@ def test_media_album(b):
     setup(b)
     msg(b, 1, "/settings")
     assert "Медиа с таймером" not in str(b.out[-1])
+    b.out.clear()
     event(
         b,
         m=1,
@@ -750,12 +751,17 @@ def test_media_album(b):
     for _ in range(10):
         if not b.work():
             break
-    sent = [(method, kw) for method, kw in b.out if kw.get("protect_content")]
+    methods = {method for method, _ in core.MEDIA.values()}
+    sent = [(method, kw) for method, kw in b.out if method in methods]
+    assert all(not kw.get("protect_content") for _, kw in sent)
     assert [(method, kw["chat_id"]) for method, kw in sent] == [
         (k, 1) for k in ("sendPhoto", "sendVideo", "sendVideoNote", "sendSticker")
     ]
     assert sent[0][1]["photo"] == "large"
     assert b"large" not in b.val("select media from events where id=1")
+    b.context(1)
+    b.deliver_media(1, manual=True)
+    assert b.out[-1] == ("sendPhoto", {"chat_id": 1, "photo": "large"})
 
 
 def test_timer_media_is_saved_without_a_setting(b):
@@ -776,8 +782,11 @@ def test_timer_media_is_saved_without_a_setting(b):
     assert b.work()
     assert b.out[-1][0] == "sendPhoto"
     assert b.out[-1][1]["files"]["photo"][0] == "view_once.jpg"
+    assert b.out[-1][1]["protect_content"] is True
     # Manual resend from history still works.
-    b.deliver_media(1)
+    b.out.clear()
+    b.deliver_media(1, manual=True)
+    assert b.out[-1][1]["protect_content"] is True
     assert b.out[-1][0] == "sendPhoto"
     assert b.out[-1][1]["files"]["photo"][0] == "view_once.jpg"
     # Legacy values cannot disable timer capture or shorten media retention.
@@ -812,13 +821,15 @@ def test_voice_delivery(b):
     # the ordinary voice follows on deletion via its Telegram reference.
     assert len(voices) == 3
     assert sum("files" in kw for kw in voices) == 2
-    assert dict(chat_id=1, voice="voice_sample", protect_content=True) in voices
+    assert dict(chat_id=1, voice="voice_sample") in voices
     assert "Голосовое сообщение" in str(b.out)
     saved = [kw for kw in voices if "files" in kw]
+    assert all(kw["protect_content"] for kw in saved)
     assert all(kw["files"]["voice"][2] == "audio/ogg" for kw in saved)
     # Manual resend from history still works after the automatic delivery.
     b.context(1)
     b.deliver_media(1, manual=True)
+    assert b.out[-1][1]["protect_content"] is True
     assert b.out[-1][1]["files"]["voice"][2] == "audio/ogg"
 
 
