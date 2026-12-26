@@ -9,8 +9,10 @@ import psutil
 from PIL import Image, ImageDraw, ImageFont
 
 import monitoring
-from core import LOCAL, APIError, D, date, day_start, dec, enc, media_dir, now, token
+from core import LOCAL, REF_CONNECT, APIError, D, date, day_start, dec, enc, media_dir, now, token
 from ui import MENU, UI
+
+COMBINED = f"{REF_CONNECT}/0/combined"
 
 FORMS = {
     "plan": ("Тариф|Plan", "RU / EN / days / Stars"),
@@ -904,7 +906,7 @@ class Admin(UI):
             "@" + dec(username) if username else self.tr("нет @username|no username")
         )
 
-    def _user_card(self, uid, directory_page=0, parent=None, referral_page=0):
+    def _user_card(self, uid, directory_page=0, parent=None, referral_page=0, from_leaders=False):
         account = self.one(
             """select u.*, h.username, s.username sponsor_name, r.until_t,
                    exists(select from links l where l.u=u.u and l.active) connected,
@@ -923,6 +925,8 @@ class Admin(UI):
             if parent
             else ["admin", "section", "people", directory_page]
         )
+        if from_leaders:
+            self.back = ["admin", "ref_leaders"]
         paid = self.one(
             """select count(*) filter(where refund is null) n,
                 coalesce(sum(stars) filter(where refund is null),0) stars,
@@ -930,14 +934,7 @@ class Admin(UI):
                 from payments where u=%s""",
             uid,
         )
-        refs = self.one(
-            """select count(*) n,count(i.trial) linked,
-                count(*) filter(where exists(select from payments p where p.u=i.u and p.refund is null)) paid,
-                coalesce(sum(g.d) filter(where g.revoked is null),0) bonus
-                from users i left join grants g on g.id='ref'||i.u and g.u=i.sponsor
-                where i.sponsor=%s""",
-            uid,
-        )
+        refs = self.referral_totals(uid)
         sponsor = account["sponsor"]
         source = (
             self.tr("Кампания · |Campaign · ") + account["src"]
@@ -994,6 +991,7 @@ class Admin(UI):
                 "manual": "Вручную|Manual",
                 "promo:": "Промокод|Promo",
                 "ref": "Реферал|Referral",
+                "welcome:": "За подключение по приглашению|Welcome bonus",
                 "pay": "Оплата или подарок|Payment or gift",
             }
             kind = next(
@@ -1028,6 +1026,8 @@ class Admin(UI):
             + str(refs["bonus"] // D)
             + self.tr(" дн.| days"),
         ]
+        if self.val("select trigger_name from referral where id=1") == "combined":
+            details.append(self.referral_progress(refs))
         keys = [("👥 Кого пригласил|👥 Invitees", ["admin", "invitees", uid, 0, directory_page])]
         if sponsor:
             keys.append(
@@ -1049,6 +1049,39 @@ class Admin(UI):
         )
         return self.say("\n".join(details), keys, raw=True, heading=True)
 
+    def _ref_leaders(self):
+        self.back = ["admin", "form", "referral"]
+        rows = self.q("""with ranking as (
+                select sponsor as u, count(*) invited, count(trial) linked,
+                       count(*) filter(where exists(select from payments p where p.u=i.u and p.refund is null)) paid
+                from users i where sponsor is not null group by sponsor
+                order by paid desc,linked desc,invited desc,sponsor limit 10
+            ) select r.*, h.username,
+                (select coalesce(sum(d),0) from grants g where g.u=r.u and id like 'ref%%' and revoked is null) bonus
+              from ranking r join users using(u) left join handles h using(u)
+              order by paid desc,linked desc,invited desc,r.u""")
+        lines = [
+            self.tr("🏆 Топ-10 пригласивших|🏆 Top 10 inviters"),
+            self.tr("За всё время · по числу оплативших|All time · ranked by paying friends"),
+            self.tr(
+                "Оплатили / подключались / приглашено · бонус GOLD|Paid / connected / invited · GOLD bonus"
+            ),
+        ]
+        keys = []
+        for i, row in enumerate(rows, 1):
+            lines += [
+                "",
+                f"{i}. {self._account_label(row['u'], row['username'])}",
+                f"{row['paid']} / {row['linked']} / {row['invited']} · +{row['bonus'] // D}"
+                + self.tr(" дн.| days"),
+            ]
+            keys.append((str(i), ["admin", "person", row["u"], 0, None, 0, True]))
+        if not keys:
+            lines.append(self.tr("Пока нет приглашённых.|No referrals yet."))
+        else:
+            lines.append(self.tr("\nНажмите номер для карточки.|\nTap a number for details."))
+        return self.say("\n".join(lines), keys, raw=True, heading=True, grid=[5, 5])
+
     def _invitees(self, uid, page, directory_page):
         if not self.user(uid):
             return self.show("stale")
@@ -1061,7 +1094,11 @@ class Admin(UI):
                     exists(select from links l where l.u=i.u and l.active) connected,
                     exists(select from payments p where p.u=i.u and p.refund is null) paid
                 from users i left join handles h using(u)
-                left join grants g on g.id='ref'||i.u and g.u=i.sponsor
+                left join lateral (
+                    select sum(d) filter(where revoked is null) d,max(revoked) revoked
+                    from grants where u=i.sponsor and (id in ('ref'||i.u,'ref:connect:'||i.u)
+                    or id in (select 'ref:pay:'||charge from payments where u=i.u))
+                ) g on true
                 where i.sponsor=%s order by i.joined desc nulls last,i.u desc limit %s offset %s""",
             uid,
             size,
@@ -1090,10 +1127,10 @@ class Admin(UI):
             else:
                 link = self.tr("не подключался|never connected")
             payment = self.tr("оплатил|paid" if row["paid"] else "нет оплат|no payment")
-            if row["revoked"] is not None:
-                bonus = self.tr("бонус отозван|bonus revoked")
-            elif row["d"]:
+            if row["d"]:
                 bonus = f"+{row['d'] // D}" + self.tr(" дн.| days")
+            elif row["revoked"] is not None:
+                bonus = self.tr("бонус отозван|bonus revoked")
             else:
                 bonus = self.tr("без бонуса|no bonus")
             lines += ["", f"{index}. {label}", date(row["joined"]), f"{link} · {payment} · {bonus}"]
@@ -1202,6 +1239,8 @@ class Admin(UI):
             "ads": ("📣 Рассылки|📣 Campaigns", "campaign broadcast batch"),
             "support": ("💬 Поддержка|💬 Support", "reply"),
         }
+        if mode == "ref_leaders":
+            return self._ref_leaders()
         if mode == "person":
             return self._user_card(*a)
         if mode == "invitees":
@@ -1289,13 +1328,22 @@ class Admin(UI):
         if mode == "bonus":
             return self.ask("wizard_days", "Сколько дней начислять?|How many bonus days?", *a)
         if mode == "form" and a[0] == "referral":
+            self.back = ["admin", "section", "people"]
+            current = self.one("select * from referral where id=1")
             return self.say(
-                "За что начислять бонусы?|When to award days?",
+                self.tr("👥 Реферальная программа\n\nСейчас: |👥 Referral program\n\nCurrent: ")
+                + self.referral_terms(current),
                 [
+                    ("🏆 Рейтинг|🏆 Leaderboard", ["admin", "ref_leaders"]),
+                    (
+                        "🎁 Комбинированный режим|🎁 Combined mode",
+                        ["admin", "preview", "referral", COMBINED],
+                    ),
                     ("Первая оплата|First payment", ["admin", "bonus", "pay"]),
                     ("Подключение|Connection", ["admin", "bonus", "connect"]),
                     ("Выключить|Disable", ["admin", "preview", "referral", "0/0/pay"]),
                 ],
+                raw=True,
                 heading=True,
             )
         if mode == "form" and a[0] == "card":
@@ -1931,6 +1979,14 @@ class Admin(UI):
             if k == "card":
                 return self._user_card(int(s))
             view = s
+            if k == "referral":
+                self.back = ["admin", "form", "referral"]
+                d, cap, event = fields
+                view = self.referral_terms(dict(days=int(d), cap=int(cap), trigger_name=event))
+                if event == "combined":
+                    view += self.tr(
+                        "\n\nТолько будущие первые подключения и первые оплаты. Старые бонусы сохранятся.|\n\nOnly future first connections and first payments qualify. Existing rewards are kept."
+                    )
             if k in STEPS and len(fields) == len(STEPS[k]):
                 view = "\n".join(
                     self.tr(label) + " · " + val
@@ -1953,7 +2009,7 @@ class Admin(UI):
             self.u,
             now(),
             k,
-            enc(fields if k == "access" else fields[0]),
+            enc(fields if k in ("access", "referral") else fields[0]),
         )
 
         def positive(x):
@@ -2005,9 +2061,15 @@ class Admin(UI):
                 raise ValueError
         elif k == "referral":
             d, cap, event = fields
-            if event not in ("connect", "pay") or min(int(d), int(cap)) < 0:
+            if s != COMBINED and (event not in ("connect", "pay") or min(int(d), int(cap)) < 0):
                 raise ValueError
-            self.q("update referral set days=%s,cap=%s,trigger_name=%s", int(d), int(cap), event)
+            self.q(
+                "update referral set days=%s,cap=%s,trigger_name=%s where id=1",
+                int(d),
+                int(cap),
+                event,
+            )
+            return self.manage("form", "referral")
         elif k == "access":
             u, op, d, reason = fields
             u = int(u)

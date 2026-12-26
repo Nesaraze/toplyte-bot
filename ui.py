@@ -5,7 +5,22 @@ from pathlib import Path
 from urllib.parse import quote
 
 from archive import Archive, period
-from core import LOCAL, POL, D, admin_ids, date, dec, enc, now, token
+from core import (
+    LOCAL,
+    POL,
+    REF_CONNECT,
+    REF_MONTH,
+    REF_PAY,
+    REF_STEP,
+    REF_WELCOME,
+    D,
+    admin_ids,
+    date,
+    dec,
+    enc,
+    now,
+    token,
+)
 
 PUBLIC = (
     "start",
@@ -491,6 +506,65 @@ class UI(Archive):
         if self.admin and k.startswith("admin:"):
             return self.manage("preview", k[6:], s)
         return self.show("stale")
+
+    def referral_terms(self, cfg):
+        if not cfg["days"]:
+            return self.tr("Программа выключена|Program disabled")
+        if cfg["trigger_name"] == "combined":
+            return self.tr(
+                f"За первое подключение друга: +{REF_CONNECT} дн. вам, +{REF_WELCOME} дн. другу.\n"
+                f"За первую оплату: +{REF_PAY} дн. вам.\nЗа каждых {REF_STEP} оплативших: +{REF_MONTH} дн. Без лимита приглашений.\n"
+                "Возврат отменяет бонус за оплату и может отменить бонус за десятку."
+                f"|First connection: +{REF_CONNECT} days for you, +{REF_WELCOME} day for your friend.\n"
+                f"First payment: +{REF_PAY} days for you.\nEvery {REF_STEP} paying friends: +{REF_MONTH} days. Unlimited invites.\n"
+                "Refunds reverse payment rewards and may reverse milestone bonuses."
+            )
+        return (
+            str(cfg["days"])
+            + self.tr(
+                " дн. за первую оплату| days per first payment"
+                if cfg["trigger_name"] == "pay"
+                else " дн. за подключение| days per connection"
+            )
+            + self.tr(" · лимит | · limit ")
+            + str(cfg["cap"])
+        )
+
+    def referral_progress(self, counts):
+        progress = counts["qualified"] % REF_STEP
+        return (
+            self.tr(f"Прогресс к +{REF_MONTH} дн. · |Progress toward +{REF_MONTH} days · ")
+            + f"{progress}/{REF_STEP}"
+            + self.tr(" оплативших в новом режиме| qualifying friends in combined mode")
+        )
+
+    def referral_notice(self, kind, days):
+        labels = {
+            "connect": "Друг впервые подключил бота|A friend connected for the first time",
+            "welcome": "Бонус за подключение по приглашению|Welcome bonus for joining via an invitation",
+            "pay": "Первая оплата друга|A friend made their first payment",
+            "tier": f"Ещё {REF_STEP} друзей оплатили GOLD|Another {REF_STEP} friends paid for GOLD",
+            "restored": "Бонус за десятку восстановлен|Milestone bonus restored",
+        }
+        reason = (
+            self.tr(labels[kind])
+            if days > 0
+            else self.tr("Возврат оплаты друга|A friend’s payment was refunded")
+        )
+        title = self.tr(
+            "🎁 Бонус GOLD|🎁 GOLD bonus" if days > 0 else "↩️ Пересчёт GOLD|↩️ GOLD adjustment"
+        )
+        return self.say(
+            f"{title} · {days:+d}"
+            + self.tr(" дн.| day" if abs(days) == 1 else " дн.| days")
+            + "\n"
+            + reason
+            + "\nGOLD · "
+            + self.gold_status(self.u),
+            raw=True,
+            heading=True,
+            root=True,
+        )
 
     def gold_status(self, u):
         if self.permanent(u):
@@ -1073,33 +1147,21 @@ class UI(Archive):
                 heading=True,
                 grid=[2],
             )
+        if k == "ref_notice":
+            return self.referral_notice(*a)
         if k == "ref":
             cfg = self.one("select * from referral where id=1")
             if not cfg["days"]:
                 return self.show("profile")
             self.back = ["profile"]
             link = base + "ref_" + r["code"]
-            counts = self.one(
-                "select count(*) n,count(trial) c,count(*) filter(where exists(select from payments p where p.u=users.u)) paid from users where sponsor=%s",
-                u,
-            )
-            bonus = (
-                self.val(
-                    "select coalesce(sum(d),0) from grants where u=%s and id like 'ref%%' and revoked is null",
-                    u,
-                )
-                // D
-            )
+            counts = self.referral_totals(u)
+            terms = self.referral_terms(cfg)
+            if cfg["trigger_name"] == "combined":
+                terms += "\n\n" + self.referral_progress(counts)
             return self.say(
                 self.tr("Приглашения\n\n|Invitations\n\n")
-                + str(cfg["days"])
-                + self.tr(
-                    " дн. за первую оплату| days per first payment"
-                    if cfg["trigger_name"] == "pay"
-                    else " дн. за подключение| days per connection"
-                )
-                + self.tr(" · лимит | · limit ")
-                + str(cfg["cap"])
+                + terms
                 + "\n\n"
                 + "\n".join(
                     self.tr(k) + "   " + str(v)
@@ -1110,7 +1172,7 @@ class UI(Archive):
                             "Оплатили|Paid",
                             "Бонусных дней|Bonus days",
                         ],
-                        [*counts.values(), bonus],
+                        [counts["n"], counts["linked"], counts["paid"], counts["bonus"] // D],
                         strict=True,
                     )
                 )
