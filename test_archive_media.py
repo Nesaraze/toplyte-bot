@@ -1,0 +1,223 @@
+"""Archive playback tests: synthetic AV, no network, DB records or system services."""
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+import drive_delta
+import monitoring
+from deploy import archive_media as media
+from deploy import install_media as installer
+from test_archive_html import SOURCE
+
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def playback(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "STATUS", tmp_path)
+    monkeypatch.setattr(drive_delta, "ROOT", tmp_path)
+    monkeypatch.setattr(media, "CACHE", tmp_path / "cache")
+    media.CACHE.mkdir(mode=0o700)
+    (tmp_path / "Media").mkdir()
+    monkeypatch.setattr(media, "RESERVE", 0)
+    return media.Playback()
+
+
+@pytest.fixture
+def tools(monkeypatch):
+    for tool in ["ffmpeg", "ffprobe"]:
+        path = shutil.which(tool)
+        if not path:
+            pytest.skip("Requires system ffmpeg and ffprobe")
+        monkeypatch.setattr(media, tool.upper(), path)
+
+
+def synth(file, kind):
+    args = ["-f", "lavfi", "-i", "sine=duration=0.6"]
+    if kind != "voice":
+        args += [
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:duration=0.6",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+        ]
+    else:
+        args += ["-c:a", "libopus"]
+    subprocess.run(
+        [media.FFMPEG, "-v", "error", *args, "-threads", "1", str(file)], check=True, timeout=15
+    )
+
+
+@pytest.mark.parametrize("kind", ["voice", "video", "video_note"])
+def test_real_playback(tmp_path, playback, kind, tools):
+    voice = kind == "voice"
+    file = tmp_path / "Media" / ("1.ogg" if voice else "1.mp4")
+    synth(file, kind)
+    raw = file.read_bytes()
+    event = {"media": dict(kind=kind, file="Media/" + file.name)}
+    playback.prepare(tmp_path, event)
+    item = event["media"]
+    assert playback.stats["converted"] == 1 and playback.stats["failed"] == 0
+    assert (tmp_path / item["original"]).read_bytes() == raw
+    target = tmp_path / item["file"]
+    with target.open("rb") as stream:
+        _, streams = media.probe(stream)
+    assert streams["audio"]["codec_name"] == ("mp3" if voice else "aac")
+    if not voice:
+        assert streams["video"]["codec_name"] == "h264"
+        blob = target.read_bytes()
+        assert 0 < blob.index(b"moov") < blob.index(b"mdat")
+    second = media.Playback()
+    (tmp_path / "Media/2.bin").write_bytes(raw)
+    dup = {"media": dict(kind=kind, file="Media/2.bin")}
+    second.prepare(tmp_path, dup)
+    assert second.stats["reused"] == 1
+    assert (tmp_path / dup["media"]["file"]).read_bytes() == target.read_bytes()
+
+
+def test_errors_and_stats(tmp_path, playback, tools):
+    file = tmp_path / "Media/3.bin"
+    file.write_bytes(b"not audio")
+    event = {"media": dict(kind="voice", file="Media/3.bin")}
+    playback.prepare(tmp_path, event)
+    assert file.read_bytes() == b"not audio"
+    assert not file.with_suffix(".mp3").exists()
+    playback.prepare(tmp_path, {"media": dict(kind="video", file=None)})
+    playback.prepare(tmp_path, {"media": dict(kind="photo", file="Media/3.bin")})
+    playback.spent = media.MAX_SECONDS
+    playback.prepare(tmp_path, event)
+    playback.finish()
+    stats = json.loads((tmp_path / "media.json").read_text())
+    assert stats["failed"] == stats["retries"] == stats["missing"] == stats["deferred"] == 1
+    assert "3.bin" not in str(stats)
+    assert "Ошибок · 1" in monitoring.playback_status(lambda s: s.split("|")[0])
+    assert "Retries · 1" in monitoring.playback_status(lambda s: s.split("|")[-1])
+
+
+def test_cache_integrity_limits_and_paths(tmp_path, playback, monkeypatch):
+    def fake(src, voice, target, force=False):
+        target.write_bytes(b"converted")
+
+    monkeypatch.setattr(media, "convert", fake)
+    event = {"media": dict(kind="voice", file="../other")}
+    with pytest.raises(ValueError):
+        playback.prepare(tmp_path, event)
+    for i in range(2):
+        name = f"Media/{i}.bin"
+        (tmp_path / name).write_bytes(b"original")
+        event = {"media": dict(kind="voice", file=name)}
+        playback.prepare(tmp_path, event)
+        assert (tmp_path / event["media"]["file"]).read_bytes() == b"converted"
+        hit = next(media.CACHE.iterdir())
+        if i == 0:
+            hit.write_bytes(b"corrupt")
+    assert playback.stats["converted"] == 2 and not playback.stats["reused"]
+    expired = time.time() - 8 * 86400
+    os.utime(hit, (expired, expired))
+    assert not media.Playback().cache
+    assert not hit.exists()
+    monkeypatch.setattr(media, "RESERVE", 2**63)
+    playback.prepare(tmp_path, {"media": dict(kind="video", file="Media/1.mp3")})
+    assert playback.stats["deferred"] == 1
+
+
+# Match the actual v29 stream lifecycle and decoded media assignment.
+RAW = (
+    SOURCE.replace(
+        "                docx_items=[]",
+        """                txt=stack.enter_context((path/'chat.txt').open('w'))
+                docx_items=[]""",
+    )
+    .replace("(path/'chat.txt').write_text('text')", "txt.write('text')")
+    .replace(
+        "                body_html='text'",
+        """                if eo.get('media'):
+                    eo['media']=dict(eo['media'])
+                    (path/'metadata').write_text(str(eo['media']))
+                body_html='text'""",
+    )
+    .replace("'photo','file':'Media/img.jpg'", "'voice','file':'Media/test.ogg'")
+    .replace(
+        "(path/'Media'/'img.jpg').write_bytes(b'image')",
+        "(path/'Media'/'test.ogg').write_bytes(Path('source.ogg').read_bytes())",
+    )
+)
+
+
+def test_patched_export_and_rollback(tmp_path, monkeypatch, tools):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(installer, "trusted", Path.read_bytes)
+    monkeypatch.setattr(installer, "atomic", lambda path, data, *args: path.write_bytes(data))
+    for key in ["SCRIPT", "WORKER", "BACKUP", "SOURCE"]:
+        monkeypatch.setattr(installer, key, tmp_path / key)
+    monkeypatch.setitem(installer.html, "BACKUP", tmp_path / "original")
+    monkeypatch.setitem(installer.html["patch"].__globals__, "HELPER", installer.html["SOURCE"])
+    installer.html["BACKUP"].write_text(RAW)
+    initial = installer.html["patch"](RAW)
+    installer.SCRIPT.write_text(initial)
+    installer.SOURCE.write_text(
+        Path(media.__file__)
+        .read_text()
+        .replace("/var/lib/spy-drive-status", str(tmp_path))
+        .replace("/usr/bin/ffprobe", media.FFPROBE)
+        .replace("/usr/bin/ffmpeg", media.FFMPEG)
+    )
+    # Smoke test executes real codecs, without requesting root in the test runner.
+    monkeypatch.setattr(installer, "require_root", lambda: None)
+    installer.setup("check")
+    assert not installer.WORKER.exists()
+    installer.setup("install")
+    installer.setup("install")
+    synth(tmp_path / "source.ogg", "voice")
+    subprocess.run(["/bin/bash", str(installer.SCRIPT)], check=True, timeout=25)
+    path = tmp_path / "User 1/A [2]"
+    for file in ("chat.html", "preview.html", "metadata"):
+        assert "Media/test.mp3" in (path / file).read_text()
+    assert (path / "Media/Originals/test.ogg").read_bytes() == (
+        tmp_path / "source.ogg"
+    ).read_bytes()
+    assert not list(tmp_path.rglob("chat.docx")) and not list(tmp_path.rglob("chat.txt"))
+    assert (tmp_path / "counts.json").read_text() == "5"
+    installer.setup("rollback")
+    assert installer.SCRIPT.read_text() == initial
+    installer.SCRIPT.write_text("changed")
+    with pytest.raises(ValueError, match="refusing overwrite"):
+        installer.setup("install")
+
+
+def test_patch_guards():
+    source = installer.html["patch"](RAW)
+    for changed in [
+        source.replace("chat.txt", "other.txt"),
+        source.replace("chat.docx", "other.docx"),
+        source.replace("eo['media']=", "unknown="),
+    ]:
+        with pytest.raises(ValueError, match="Unknown writer"):
+            installer.patch(changed)
+
+
+def test_retry_then_publish(tmp_path, playback, monkeypatch):
+    source = tmp_path / "Media/4.mp4"
+    source.write_bytes(b"raw")
+
+    def retry(file, voice, target, force=False):
+        if not force:
+            raise subprocess.TimeoutExpired("ffmpeg", 1)
+        target.write_bytes(b"play")
+
+    monkeypatch.setattr(media, "convert", retry)
+    playback.prepare(tmp_path, {"media": dict(kind="video_note", file="Media/4.mp4")})
+    assert source.read_bytes() == b"play"
+    assert (tmp_path / "Media/Originals/4.mp4").read_bytes() == b"raw"
+    assert playback.stats["retries"] == playback.stats["converted"] == 1
+    assert not playback.stats["failed"]
