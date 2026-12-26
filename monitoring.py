@@ -9,6 +9,7 @@ import drive_delta
 import drive_status
 from core import LOCAL, now
 
+MEDIA_FIELDS = {"at", "converted", "reused", "retries", "failed", "missing", "deferred", "seconds"}
 STATES = {
     "current": "актуально|current",
     "updated": "установлено|updated",
@@ -46,7 +47,10 @@ def read(name):
             result = {}
             for k, v in data.items():
                 if (
-                    k in ("at", "attempt", "checked", "count", "size", "free", "total")
+                    (
+                        k in ("at", "attempt", "checked", "count", "size", "free", "total")
+                        or (name == "media" and k in MEDIA_FIELDS)
+                    )
                     and type(v) is int
                     and 0 <= v < 2**64
                 ):
@@ -229,6 +233,29 @@ def monitor_inventory(bot, inv):
             incident(bot, "inventory", "incomplete", attempt=attempt)
 
 
+def playback_status(tr):
+    data = read("media")
+    if not MEDIA_FIELDS.issubset(data):
+        return ""
+    lines = [
+        tr("Медиа · последняя обработка|Media · last processing") + " · " + stamp(data["at"]),
+        tr("Подготовлено|Prepared")
+        + f" · {data['converted']} · "
+        + tr("из кэша|cached")
+        + f" · {data['reused']}",
+        tr("Повторные попытки|Retries")
+        + f" · {data['retries']} · FFmpeg · {data['seconds']} "
+        + tr("с|s"),
+        ("⚠️ " if data["failed"] or data["missing"] else "")
+        + tr("Ошибок|Failed")
+        + f" · {data['failed']} · "
+        + tr("нет файла|missing")
+        + f" · {data['missing']}",
+        tr("Отложено|Deferred") + f" · {data['deferred']}",
+    ]
+    return "\n".join(lines)
+
+
 def inventory(tr):
     d = read("inventory")
     if not d:
@@ -383,7 +410,8 @@ def drive_page(bot, action):
     inv = read("inventory")
     hourly = (drive_delta.ROOT / "hourly").is_file()
     if action == "diagnostics":
-        return drive_status.report(tr, t, drive_delta.summary(bot) + "\n" + inventory(tr))
+        details = [drive_delta.summary(bot), inventory(tr), playback_status(tr)]
+        return drive_status.report(tr, t, "\n".join(filter(None, details)))
     if action == "settings":
         return (
             tr("⚙️ Настройки · UTC+3|⚙️ Settings · UTC+3")

@@ -1,0 +1,237 @@
+"""Install optional Drive playback conversion on the known HTML v29 exporter."""
+
+import argparse
+import ast
+import os
+import re
+import runpy
+import stat
+import subprocess
+import tempfile
+import wave
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parent
+html = runpy.run_path(str(BASE / "archive_html.py"))
+trusted = html["trusted"]
+atomic = html["atomic"]
+SCRIPT = html["SCRIPT"]
+BACKUP = SCRIPT.with_name("spy-archive-drive.before-media")
+WORKER = SCRIPT.with_name("toplyte-archive-media.py")
+SOURCE = BASE / "archive_media.py"
+
+
+def patch(source):
+    """Replace only specific statements in the already installed Python heredoc."""
+    lines = source.split("\n")
+    head = next(
+        i
+        for i, line in enumerate(lines)
+        if line.startswith("_toplyte_view = _toplyte_runpy.run_path(")
+    )
+    start = max(i + 1 for i in range(head) if re.search(r"""<<\s*['"]?PY['"]?\s*$""", lines[i]))
+    end = lines.index("PY", head)
+    program = "\n".join(lines[start:end])
+    tree = ast.parse(program)
+    code = program.split("\n")
+    loop = code.index("        for u,p,i,who,a,b in cur:") + 1
+    row = code.index("                _toplyte_view.add(i,mo,eo)") + 1
+    finish = code.index("_toplyte_view.finish()") + 1
+    txt = []
+    docs = []
+    media = []
+    appends = []
+    for node in ast.walk(tree):
+        if not loop < getattr(node, "lineno", 0) < finish:
+            continue
+        if (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Div)
+            and isinstance(node.left, ast.Name)
+            and node.left.id == "path"
+            and isinstance(node.right, ast.Constant)
+            and node.right.value == "chat.txt"
+        ):
+            txt.append(node)
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if (
+                isinstance(target, ast.Subscript)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "eo"
+                and isinstance(target.slice, ast.Constant)
+                and target.slice.value == "media"
+                and not isinstance(node.value, ast.Constant)
+            ):
+                media.append(node)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            call = node.value
+            name = ast.unparse(call.func)
+            if name == "docx_items.append":
+                appends.append(node)
+            elif (
+                (
+                    "docx" in name.lower()
+                    or any(
+                        isinstance(n, ast.Constant) and n.value == "chat.docx"
+                        for n in ast.walk(call)
+                    )
+                )
+                and any(isinstance(n, ast.Name) and n.id == "docx_items" for n in ast.walk(call))
+            ) or (
+                isinstance(call.func, ast.Attribute)
+                and call.func.attr in ("write_bytes", "write_text", "save")
+                and any(
+                    isinstance(n, ast.Constant) and n.value == "chat.docx" for n in ast.walk(call)
+                )
+            ):
+                docs.append(node)
+    docs.sort(key=lambda node: node.lineno)
+    if len(txt) != 1 or len(docs) != 2 or len(appends) != 1 or len(media) != 1:
+        raise ValueError(
+            f"Unknown writer: TXT={len(txt)}, DOCX={len(docs)}, rows={len(appends)}, media={len(media)}"
+        )
+    hook = media[0]
+    if not docs[0].lineno < txt[0].lineno < hook.lineno < appends[0].lineno < row < docs[1].lineno:
+        raise ValueError("Unexpected writer order")
+    # Keep the existing text stream lifetime, but never put chat.txt in the tree.
+    text = txt[0]
+    if text.lineno != text.end_lineno or code[text.lineno - 1].count("chat.txt") != 1:
+        raise ValueError("Unknown TXT path")
+    code[text.lineno - 1] = code[text.lineno - 1].replace("chat.txt", "/dev/null")
+    for node in [*docs, *appends]:
+        # AST columns are UTF-8 byte offsets. Preserve inline try/if and comments.
+        prefix = code[node.lineno - 1].encode()[: node.col_offset].decode()
+        suffix = code[node.end_lineno - 1].encode()[node.end_col_offset :].decode()
+        code[node.lineno - 1] = prefix + "pass" + suffix
+        for i in range(node.lineno, node.end_lineno):
+            code[i] = ""
+    code[head - start] += (
+        f"\n_toplyte_media = _toplyte_runpy.run_path({str(WORKER)!r})['Playback']()"
+    )
+    code[hook.end_lineno - 1] += "\n" + " " * hook.col_offset + "_toplyte_media.prepare(path,eo)"
+    code[finish - 1] += "\n_toplyte_media.finish()"
+    result = "\n".join(code)
+    compile(result, "<archive-media>", "exec")
+    return "\n".join([*lines[:start], result, *lines[end:]])
+
+
+def smoke():
+    worker = runpy.run_path(str(SOURCE))
+    with tempfile.TemporaryDirectory() as folder:
+        file = Path(folder) / "test.wav"
+        with wave.open(str(file), "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", ""))
+            wav.writeframes(bytes(16000))
+        worker["convert"](file, True, file.with_suffix(".mp3"))
+        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as dst:
+            worker["run"](
+                [
+                    worker["FFMPEG"],
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=size=64x64:duration=0.4",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc",
+                    "-t",
+                    "0.4",
+                    "-c:v",
+                    "mpeg4",
+                    "-threads",
+                    "1",
+                    "-c:a",
+                    "aac",
+                    "-f",
+                    "mp4",
+                    "-y",
+                    "/proc/self/fd/1",
+                ],
+                src,
+                dst,
+                10,
+            )
+            video = file.with_suffix(".mp4")
+            video.write_bytes(dst.read())
+        worker["convert"](video, False, file.with_suffix(".ready"), force=True)
+    return worker["CACHE"]
+
+
+def require_root():
+    if os.geteuid() != 0:
+        raise ValueError("Run as root")
+
+
+def setup(action):
+    require_root()
+    current = trusted(SCRIPT)
+    info = SCRIPT.stat()
+    saved = BACKUP.exists() or BACKUP.is_symlink()
+    original = trusted(BACKUP) if saved else current
+    if original != html["patch"](trusted(html["BACKUP"]).decode()).encode():
+        raise ValueError("Expected installed v29 HTML script")
+    modified = patch(original.decode()).encode()
+    if current not in (original, modified):
+        raise ValueError("Archive changed since backup; refusing overwrite")
+    target = original if action == "rollback" else modified
+    subprocess.run(
+        ["/bin/bash", "-n"],
+        input=target,
+        check=True,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin"},
+    )
+    if action == "rollback":
+        if not saved:
+            raise ValueError("No media backup")
+    else:
+        worker = trusted(SOURCE)
+        installed = WORKER.exists() or WORKER.is_symlink()
+        if installed and trusted(WORKER) != worker:
+            raise ValueError("Unknown playback helper")
+        try:
+            cache = smoke()
+        except (subprocess.SubprocessError, KeyError, ValueError) as exc:
+            raise ValueError("FFmpeg/FFprobe self-test failed: " + type(exc).__name__) from None
+        if cache.is_symlink() or (
+            cache.exists()
+            and (
+                not cache.is_dir()
+                or cache.stat().st_uid != os.geteuid()
+                or cache.stat().st_mode & 0o077
+            )
+        ):
+            raise ValueError("Unsafe playback cache")
+        if action == "check":
+            return
+        cache.mkdir(mode=0o700, exist_ok=True)
+        if not saved:
+            atomic(BACKUP, original, 0o600, info.st_gid)
+        if not installed:
+            atomic(WORKER, worker, 0o644, info.st_gid)
+    if current != target:
+        if trusted(SCRIPT) != current:
+            raise ValueError("Concurrent change to archive script")
+        atomic(SCRIPT, target, stat.S_IMODE(info.st_mode), info.st_gid)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["check", "install", "rollback"])
+    args = parser.parse_args()
+    try:
+        setup(args.action)
+    except SyntaxError as exc:
+        raise SystemExit(f"Unknown Python writer near line {exc.lineno}") from None
+    except (StopIteration, IndexError, KeyError, subprocess.SubprocessError):
+        raise SystemExit(
+            "Archive structure or FFmpeg/FFprobe self-test failed; not installed"
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
+    print("Archive media:", args.action, "OK")
