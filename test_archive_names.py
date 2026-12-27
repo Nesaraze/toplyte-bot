@@ -1,6 +1,10 @@
+import hashlib
+import inspect
+import os
 from pathlib import Path
 
 import pytest
+from cryptography.fernet import Fernet
 
 from core import enc
 from deploy import archive_html, install_media
@@ -58,6 +62,20 @@ def test_setup_with_media(tmp_path, monkeypatch):
     names.setup("check")
     assert not names.BACKUP.exists()
     names.setup("install")
+    installed = names.SCRIPT.read_bytes()
+    previous = b"class _ToplyteFolders: pass\n"
+    monkeypatch.setattr(names, "PREVIOUS_HELPER", hashlib.sha256(previous).hexdigest())
+    old = installed.replace(inspect.getsource(names._ToplyteFolders).encode(), previous)
+    assert old != installed
+    for bad in (old + b"# change", old.replace(previous, previous + b"# change")):
+        names.SCRIPT.write_bytes(bad)
+        with pytest.raises(ValueError, match="refusing overwrite"):
+            names.setup("install")
+    names.SCRIPT.write_bytes(old)
+    names.setup("check")
+    assert names.SCRIPT.read_bytes() == old
+    names.setup("install")
+    assert names.SCRIPT.read_bytes() == installed
     names.setup("install")
     assert names.BACKUP.read_text() == original
     assert "_toplyte_media.prepare(path,eo)" in names.SCRIPT.read_text()
@@ -76,7 +94,8 @@ def test_setup_with_media(tmp_path, monkeypatch):
             names.patch(invalid)
 
 
-def test_v29_account_files_after_cursor_closed(b, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["writer", "missing", "malformed", "ambiguous"])
+def test_v29_account_files_after_cursor_closed(b, tmp_path, monkeypatch, mode, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(archive_html, "HELPER", archive_html.SOURCE.resolve())
     b.q("insert into handles values(1,%s,%s)", b.handle_key("Test_User"), enc("Test_User"))
@@ -97,15 +116,27 @@ for u in (1,2,3):
     class Rows(list):
         connection = b.con
 
+    runtime = {"Rows": Rows, "label": str}
+    if mode in ("writer", "ambiguous"):
+        runtime["archive_cipher"] = Fernet(os.environ["DATA_KEY"].encode())
+    monkeypatch.delenv("DATA_KEY")
+    if mode == "malformed":
+        monkeypatch.setenv("DATA_KEY", "invalid")
+    if mode == "ambiguous":
+        runtime["other"] = Fernet(Fernet.generate_key())
     script = names.patch(original)
     program = script.split("<<'PY'\n")[1].split("\nPY\n")[0]
     exec(
         program.replace("with ExitStack()", "cur=Rows(cur)\nwith ExitStack()"),
-        {"Rows": Rows, "label": str},
+        runtime,
     )
-    assert Path("@Test_User/summary").read_text() == "владелец User 1"
-    assert Path("@Test_User/A [2]/chat.html").exists()
-    assert not Path("User 1").exists()
+    owner = Path("@Test_User" if mode == "writer" else "User 1")
+    assert (owner / "summary").read_text() == "владелец User 1"
+    assert (owner / "A [2]/chat.html").exists()
+    assert Path("User 1").exists() != Path("@Test_User").exists()
+    log = capsys.readouterr().err
+    assert ("username resolved" if mode == "writer" else "using ID") in log
+    assert "Test_User" not in log
     assert Path("User 2/summary").exists() and Path("User 3/summary").exists()
     for bad in [
         'other=Path(f"User {int(u)}")',
