@@ -154,3 +154,34 @@ def test_daily_digest_waits_for_morning(b, monkeypatch):
     assert b.clock[0] % 86400 < 9 * 3600
     b.tick()
     assert b.val("select count(*) from alerts where k='daily_digest'") == 0
+
+
+def test_daily_outgoing_report(b):
+    from core import D, day_start, now
+
+    b.clock[0] = day_start(now()) + D - 1
+    for uid in (1, 3):
+        setup(b, uid)
+    event(b, **{"from": {"id": 1}})
+    b.clock[0] += 1
+    for uid in (1, 3):
+        event(b, u=uid, m=2, **{"from": {"id": uid}})
+    event(b, m=3)  # incoming
+    event(b, "edited_business_message", m=2, **{"from": {"id": 1}})
+    event(b, "edited_business_message", m=4, **{"from": {"id": 1}})
+    event(b, "deleted_business_messages", message_ids=[2])
+    msg(b, 3, "📊 Reports")
+    text = b.out[-1][1]["text"]
+    assert "Today · 2\nYesterday · 1" in text and "Senders today · 2" in text
+    assert "Альфа" not in text and text.count(" · 0") == 5
+    event(b, m=5, **{"from": {"id": 1}})
+    msg(b, 3, "📊 Reports")
+    click(b, 3, "🔄 Refresh")
+    assert "Today · 3" in b.out[-1][1]["text"]
+    b.q("insert into team values(1,'manager'),(2,'support')")
+    b.context(1)
+    b.panel("reports")
+    assert "Сегодня · 3\nВчера · 1" in b.out[-1][1]["text"]
+    b.context(2)
+    b.panel("reports")
+    assert "Senders today" not in str(b.out[-1])
