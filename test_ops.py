@@ -174,7 +174,15 @@ def test_daily_outgoing_report(b):
     text = b.out[-1][1]["text"]
     assert "Today · 2\nYesterday · 1" in text and "Senders today · 2" in text
     assert "Альфа" not in text and text.count(" · 0") == 5
+    b.context(3)
+    b.panel("person", 2)
+    assert "Sent today (Moscow time) · 0" in b.out[-1][1]["text"]
+    b.panel("person", 1)
+    assert "Sent today (Moscow time) · 1" in b.out[-1][1]["text"]
     event(b, m=5, **{"from": {"id": 1}})
+    click(b, 3, "🔄 Refresh")
+    assert "Sent today (Moscow time) · 2" in b.out[-1][1]["text"]
+    assert "Альфа" not in b.out[-1][1]["text"]
     msg(b, 3, "📊 Reports")
     click(b, 3, "🔄 Refresh")
     assert "Today · 3" in b.out[-1][1]["text"]
