@@ -91,19 +91,59 @@ def patch(source):
     return "\n".join(lines)
 
 
+def pace(traced):
+    # Only the bulk transfer: neither the incremental uploader nor the marker
+    # reads/writes should inherit a global rclone configuration change.
+    sync = status["SYNC"] + " --drive-chunk-size 16M"
+    anchor = 'echo "Archive trace: stage=sync" >&2\n' + sync + "\n"
+    if traced.count(anchor) != 1:
+        raise ValueError("Unexpected traced sync command")
+    limited = sync.replace("--transfers 4 --checkers 6", "--transfers 2 --checkers 3")
+    return traced.replace(
+        anchor,
+        'echo "Archive trace: stage=sync tps=3 burst=1 transfers=2 checkers=3" >&2\n'
+        + limited
+        + " --tpslimit 3 --tpslimit-burst 1\n",
+    )
+
+
+def check_pacing_flags():
+    flags = subprocess.check_output(
+        ["/usr/bin/rclone", "help", "flags"],
+        timeout=10,
+        stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "HOME": "/root"},
+    ).split()
+    if not {b"--tpslimit", b"--tpslimit-burst"}.issubset(flags):
+        raise ValueError("Installed rclone lacks request pacing flags")
+
+
 def setup(action):
     if os.geteuid() != 0:
         raise ValueError("Run as root")
     current = trusted(SCRIPT)
     info = SCRIPT.stat()
     saved = BACKUP.exists() or BACKUP.is_symlink()
-    if not saved and action == "rollback":
+    if not saved and action in ("rollback", "pace", "unpace"):
         raise ValueError("No trace backup")
     original = trusted(BACKUP) if saved else current
-    modified = patch(original.decode()).encode()
-    if current not in (original, modified):
+    traced = patch(original.decode())
+    modified = traced.encode()
+    limited = pace(traced).encode()
+    if current not in (original, modified, limited):
         raise ValueError("Script changed since backup; refusing overwrite")
-    target = original if action == "rollback" else modified
+    if action in ("pace", "unpace") and current == original:
+        raise ValueError("Install trace before changing request pacing")
+    if action == "rollback":
+        target = original
+    elif action == "pace":
+        check_pacing_flags()
+        target = limited
+    elif action == "unpace":
+        target = modified
+    else:
+        # Reinstalling diagnostics must not silently remove an active limit.
+        target = limited if current == limited else modified
     subprocess.run(
         ["/bin/bash", "-n"],
         input=target,
@@ -122,7 +162,7 @@ def setup(action):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["check", "install", "rollback"])
+    parser.add_argument("action", choices=["check", "install", "rollback", "pace", "unpace"])
     args = parser.parse_args()
     try:
         setup(args.action)
