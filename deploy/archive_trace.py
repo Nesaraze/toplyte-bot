@@ -1,7 +1,6 @@
 """Install privacy-safe stage diagnostics for the external v29 snapshot service."""
 
 import argparse
-import json
 import os
 import runpy
 import stat
@@ -180,19 +179,38 @@ def smoke(worker):
         program = worker.replace("/var/lib/spy-drive-status/transfer.json", "progress.json")
         if program == worker:
             raise ValueError("Unexpected progress layout")
-        for attempt in range(2):
-            subprocess.run(
+        expected = files(src)
+        previous = None
+        for attempt in (1, 2):
+            result = subprocess.run(
                 ["/usr/bin/python3", "-I", "-", "/dev/null", "dst"],
                 input=program.encode(),
                 cwd=base,
                 env={"PATH": "/usr/bin:/bin", "HOME": folder},
                 timeout=30,
-                check=True,
                 stderr=subprocess.DEVNULL,
             )
-            stats = json.loads((base / "progress.json").read_bytes())
-            if files(src) != files(dst) or stats.get("bytes") != (0 if attempt else 3):
-                raise ValueError("Local rclone verification failed")
+            label = f"Local rclone test, pass {attempt}"
+            if result.returncode:
+                raise ValueError(f"{label}: worker exit {result.returncode}")
+            if files(src) != expected:
+                raise ValueError(f"{label}: source changed")
+            actual = files(dst)
+            if actual.keys() != expected.keys():
+                missing = len(expected.keys() - actual.keys())
+                extra = len(actual.keys() - expected.keys())
+                raise ValueError(f"{label}: missing={missing}, extra={extra}")
+            if actual != expected:
+                raise ValueError(f"{label}: file contents differ")
+            # rclone versions/backends account differently for local copies and
+            # moves. Verify idempotence on disk, even without a final stats log.
+            snapshot = {}
+            for rel in expected:
+                info = (dst / rel).stat()
+                snapshot[rel] = (info.st_ino, info.st_ctime_ns, info.st_mtime_ns)
+            if previous is not None and previous != snapshot:
+                raise ValueError(f"{label}: unchanged files rewritten")
+            previous = snapshot
 
 
 def files(root):

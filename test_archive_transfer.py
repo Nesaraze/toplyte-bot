@@ -150,3 +150,45 @@ def test_real_rclone(tmp_path):
         assert stats["bytes"] == (1024 if attempt == 2 else 0)
         if attempt == 0:
             assert stats["renames"] == 30
+
+
+@pytest.mark.parametrize("stats", [None, 0, 3, 12])
+def test_install_smoke_uses_files_not_accounting(stats):
+    trace.smoke(f"""
+from pathlib import Path
+import shutil
+report=Path('/var/lib/spy-drive-status/transfer.json')
+if {stats!r} is not None:
+    report.write_text('{{"bytes": {stats}}}')
+if Path('dst/obsolete').exists():
+    shutil.rmtree('dst')
+    shutil.copytree('tree','dst')
+""")
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ("raise SystemExit(5)", "pass 1: worker exit 5"),
+        ("pass", "pass 1: missing=1, extra=2"),
+        ("Path('tree/index.html').unlink()", "pass 1: source changed"),
+        (
+            "shutil.rmtree('dst'); shutil.copytree('tree','dst'); Path('dst/index.html').write_bytes(b'bad')",
+            "pass 1: file contents differ",
+        ),
+        (
+            "if Path('dst/obsolete').exists(): shutil.rmtree('dst'); shutil.copytree('tree','dst')\nelse: os.utime('dst/index.html',(1,1))",
+            "pass 2: unchanged files rewritten",
+        ),
+    ],
+)
+def test_install_smoke_rejects_bad_sync(fault, message):
+    with pytest.raises(ValueError, match=message):
+        trace.smoke(
+            """import os,shutil
+from pathlib import Path
+report=Path('/var/lib/spy-drive-status/transfer.json')
+report.write_text('{"bytes":3}')
+"""
+            + fault
+        )
