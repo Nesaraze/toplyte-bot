@@ -82,7 +82,8 @@ def patch(source):
         for node in ast.walk(ast.parse(program))
         if isinstance(node, ast.JoinedStr) and ast.dump(node) == expected
     ]
-    if len(matches) != 1 or not loop < matches[0].lineno - 1 < begin:
+    matches.sort(key=lambda node: node.lineno)
+    if len(matches) not in (1, 2) or not loop < matches[0].lineno - 1 < begin:
         raise ValueError("Unknown owner path layout")
     node = matches[0]
     line = code[node.lineno - 1].encode()
@@ -93,6 +94,20 @@ def patch(source):
     code[node.lineno - 1] = (
         line[: node.col_offset] + b"_toplyte_folders(cur,int(u))" + line[node.end_col_offset :]
     ).decode()
+    if len(matches) == 2:
+        # v29 also writes account-level files after the chat stream closes.
+        # Reuse the snapshot name without touching the (possibly closed) cursor.
+        folder = matches[1]
+        pos = folder.lineno - 1
+        if (
+            pos <= begin
+            or folder.end_lineno != folder.lineno
+            or not re.fullmatch(r"    folder\s*=\s*Path\(.*\)\s*", code[pos])
+            or ast.dump(ast.parse(code[pos].strip()))
+            != ast.dump(ast.parse('folder=Path(f"User {int(u)}")'))
+        ):
+            raise ValueError("Unexpected account folder expression")
+        code[pos] = '    folder=Path(_toplyte_folders.names.get(int(u), f"User {int(u)}"))'
     code[head - start] += (
         "\n" + inspect.getsource(_ToplyteFolders) + "\n_toplyte_folders = _ToplyteFolders()"
     )
