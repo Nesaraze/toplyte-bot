@@ -847,14 +847,77 @@ class Admin(UI):
             heading=True,
         )
 
+    def message_activity(self):
+        from datetime import datetime
+
+        current = now()
+        today = day_start(current)
+        start = today - 6 * D
+        # Count each archived outgoing message once, even if its new event
+        # was retried. An edit without an observed original is not a send.
+        daily = {
+            r["day"]: r
+            for r in self.q(
+                """select (m.t - %s) / 86400 as day, count(*) sent,
+               count(distinct m.u) filter(where m.t >= %s) senders
+               from msgs m where m.t between %s and %s and m.author=m.u and m.expiry>%s
+               and exists(select from events e where e.msg=m.id and e.k='new')
+               group by 1""",
+                start,
+                today,
+                start,
+                current,
+                current,
+            )
+        }
+        lines = [
+            self.tr("📊 Отчёты|📊 Reports"),
+            "",
+            self.tr(
+                "💬 Отправлено с подключённых аккаунтов · МСК|💬 Sent from connected accounts · Moscow time"
+            ),
+        ]
+        for day in range(6, -1, -1):
+            row = daily.get(day, {})
+            if day == 6:
+                label = self.tr("Сегодня|Today")
+            elif day == 5:
+                label = self.tr("Вчера|Yesterday")
+            else:
+                label = datetime.fromtimestamp(start + day * D, LOCAL).strftime(
+                    "%d.%m" if self.ru else "%b %d"
+                )
+            lines.append(f"{label} · {row.get('sent', 0):,}".replace(",", " "))
+        lines.extend(
+            [
+                "",
+                self.tr("Отправителей сегодня · |Senders today · ")
+                + str(daily.get(6, {}).get("senders", 0)),
+                self.tr(
+                    "По данным архива, без входящих и правок.|Archived messages only, excluding incoming messages and edits."
+                ),
+            ]
+        )
+        return "\n".join(lines)
+
     def staff_view(self, mode, *a):
         if mode == "reports":
             return self.say(
-                "Отчёты|Reports",
+                self.message_activity(),
                 [
-                    ("7 дней|7 days", ["admin", "report", 7]),
-                    ("30 дней|30 days", ["admin", "report", 30]),
+                    (
+                        "За неделю|Last 7 days" if self.admin else "7 дней|7 days",
+                        ["admin", "report", 7],
+                    ),
+                    (
+                        "За месяц|Last 30 days" if self.admin else "30 дней|30 days",
+                        ["admin", "report", 30],
+                    ),
+                    ("🔄 Обновить|🔄 Refresh", ["admin", "reports"]),
                 ],
+                raw=True,
+                grid=[2],
+                heading=True,
             )
         if mode == "report":
             return self.report(*a)
@@ -1433,15 +1496,7 @@ class Admin(UI):
         if mode in ("video", "texts", "icons", "enable_icons", "disable_icons"):
             self.back = ["admin", "design"]
         if mode == "reports":
-            return self.say(
-                "📊 Отчёты|📊 Reports",
-                [
-                    ("За неделю|Last 7 days", ["admin", "report", 7]),
-                    ("За месяц|Last 30 days", ["admin", "report", 30]),
-                ],
-                grid=[2],
-                heading=True,
-            )
+            return self.staff_view(mode)
         if mode == "icons":
             active = self.val("select enabled and animated from gold_icons")
             return self.say(
