@@ -6,10 +6,13 @@ import math
 import os
 import pwd
 import re
+import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 STATUS = Path("/var/lib/spy-drive-status")
@@ -219,10 +222,27 @@ def convert(file, voice, target, force=False):
             shutil.copyfileobj(dst, result)
 
 
+@contextmanager
+def staging_file(parent):
+    # v29 can enter tree/ before dropping privileges. Python 3.12+ mkdtemp
+    # resolves a relative dir to an absolute path, which then needs traversal
+    # rights through root's private workspace. Keep both writes and cleanup
+    # relative to the supplied media directory, on the destination filesystem.
+    folder = parent / (".play-" + secrets.token_hex(16))
+    folder.mkdir(mode=0o700)
+    ready = folder / "validated"
+    try:
+        yield ready
+    finally:
+        ready.unlink(missing_ok=True)
+        folder.rmdir()
+
+
 class Playback:
     def __init__(self):
         self.stats = dict(converted=0, reused=0, failed=0, retries=0, deferred=0, missing=0)
         self.spent = 0
+        self.warned = set()
         self.cache = {}
         self.cache_size = 0
         if (
@@ -243,6 +263,14 @@ class Playback:
             self.cache[path.name[:64]] = (info.st_mtime, info.st_size, path)
             self.cache_size += info.st_size
         self.trim(0)
+
+    def warn(self, stage, exc):
+        if stage not in self.warned:
+            self.warned.add(stage)
+            print(
+                f"Archive media: stage={stage} error={type(exc).__name__} errno={getattr(exc, 'errno', None)}",
+                file=sys.stderr,
+            )
 
     def trim(self, extra):
         expired = time.time() - 7 * 86400
@@ -292,8 +320,8 @@ class Playback:
                     os.link(tmp.name, hit)
                 self.cache[key] = (hit.stat().st_mtime, size, hit)
                 self.cache_size += size
-        except OSError:
-            pass  # A cache miss is preferable to losing a verified output.
+        except OSError as exc:
+            self.warn("cache", exc)  # Keep the verified output even if caching failed.
         return "converted"
 
     def prepare(self, folder, event):
@@ -320,6 +348,7 @@ class Playback:
             or (file != target and (target.exists() or target.is_symlink()))
         ):
             raise ValueError("Unsafe or duplicate media destination")
+        stage = "input"
         try:
             if not 0 < file.stat().st_size <= 20 * MIB:
                 self.stats["failed"] += 1
@@ -327,14 +356,17 @@ class Playback:
             if shutil.disk_usage(folder).free < RESERVE + MAX_OUTPUT:
                 self.stats["deferred"] += 1
                 return
-            with tempfile.TemporaryDirectory(dir=file.parent) as tmp:
-                ready = Path(tmp) / "validated"
+            stage = "staging"
+            with staging_file(file.parent) as ready:
+                stage = "prepare"
                 result = self.get(file, voice, ready)
                 if not result:
                     return
+                stage = "original"
                 originals.mkdir(exist_ok=True)
                 # Keep an exact original, including when playback has the same suffix.
                 os.link(file, original)
+                stage = "publish"
                 try:
                     os.replace(ready, target)
                 except OSError:
@@ -347,7 +379,8 @@ class Playback:
                     file=target.relative_to(folder).as_posix(),
                     original=original.relative_to(folder).as_posix(),
                 )
-        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
+            self.warn(stage, exc)
             self.stats["failed"] += 1
 
     def finish(self):

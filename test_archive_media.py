@@ -336,3 +336,42 @@ def test_private_processing_status(playback):
     assert monitoring.read("media")["failed"] == 3
     assert (media.CACHE / "media.json").stat().st_mode & 0o077 == 0
     assert not (media.STATUS / "media.json").exists()
+
+
+def test_relative_staging_failure_cleanup(tmp_path, playback, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    file = Path("Media/private.ogg")
+    file.write_bytes(b"original")
+
+    def fail(src, voice, target, force=False):
+        assert not target.is_absolute()
+        target.write_bytes(b"partial")
+        raise PermissionError(13, "private", str(file))
+
+    monkeypatch.setattr(media, "convert", fail)
+    for _ in range(2):
+        playback.prepare(Path("."), {"media": dict(kind="voice", file=str(file))})
+    assert playback.stats["failed"] == 2
+    assert file.read_bytes() == b"original" and list(file.parent.iterdir()) == [file]
+    assert capsys.readouterr().err.splitlines() == [
+        "Archive media: stage=prepare error=PermissionError errno=13"
+    ]
+
+
+def test_worker_only_upgrade(host, tmp_path, monkeypatch):
+    installer.SOURCE.write_bytes(b"old")
+    monkeypatch.setattr(installer, "smoke", lambda: tmp_path / "playback-cache")
+    with pytest.raises(ValueError, match="Expected installed playback worker"):
+        installer.setup("upgrade-worker")
+    installer.setup("install")
+    script = installer.SCRIPT.read_bytes() + b"# names and trace installed\n"
+    installer.SCRIPT.write_bytes(script)
+    installer.SOURCE.write_bytes(b"new")
+    with pytest.raises(ValueError, match="Unknown playback helper"):
+        installer.setup("upgrade-worker")
+    monkeypatch.setattr(installer, "PREVIOUS_WORKERS", {hashlib.sha256(b"old").hexdigest()})
+    installer.setup("upgrade-worker")
+    installer.setup("upgrade-worker")
+    assert installer.SCRIPT.read_bytes() == script
+    assert installer.BACKUP.read_text() == host
+    assert installer.WORKER.read_bytes() == b"new"

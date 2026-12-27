@@ -22,6 +22,7 @@ BACKUP = SCRIPT.with_name("spy-archive-drive.before-media")
 WORKER = SCRIPT.with_name("toplyte-archive-media.py")
 SOURCE = BASE / "archive_media.py"
 PREVIOUS_WORKERS = {
+    "6b6cec33e854911c2ab874b96045e0f99e24f354121d8496812c51e89e2b32f1",  # #27
     "251087cd8c28987ae415d87f570eb79565c694ef55a421041ff703de57eddaf4",  # #25
     "eb692ff20be7adcae5a9d7670f6e4a28702be387a1d39c470e1a52dba79082b9",  # #26
 }
@@ -122,6 +123,42 @@ def patch(source):
     return "\n".join([*lines[:start], result, *lines[end:]])
 
 
+def playback_test(worker, sample):
+    # Exercise the writer, not just the codecs. No reads/writes in the live cache.
+    root = sample.parent
+    cache = root / "cache"
+    cache.mkdir(mode=0o700)
+    private = root / "private"
+    tree = private / "tree"
+    (tree / "Media").mkdir(parents=True)
+    playback = worker["Playback"]
+    namespace = playback.__init__.__globals__
+    previous = namespace["CACHE"]
+    namespace["CACHE"] = cache
+    cwd = Path.cwd()
+    try:
+        raw = sample.read_bytes()
+        os.chdir(tree)
+        private.chmod(0o600)
+        for expected in ("converted", "reused"):
+            source = Path("Media") / (expected + ".wav")
+            source.write_bytes(raw)
+            event = {"media": {"kind": "voice", "file": str(source)}}
+            writer = playback()
+            writer.prepare(Path("."), event)
+            if (
+                writer.stats[expected] != 1
+                or writer.stats["failed"]
+                or Path(event["media"]["original"]).read_bytes() != raw
+                or not Path(event["media"]["file"]).stat().st_size
+            ):
+                raise ValueError("Playback self-test failed: " + expected)
+    finally:
+        private.chmod(0o700)
+        os.chdir(cwd)
+        namespace["CACHE"] = previous
+
+
 def smoke():
     worker = runpy.run_path(str(SOURCE))
     with tempfile.TemporaryDirectory() as folder:
@@ -129,7 +166,7 @@ def smoke():
         with wave.open(str(file), "wb") as wav:
             wav.setparams((1, 2, 16000, 0, "NONE", ""))
             wav.writeframes(bytes(16000))
-        worker["convert"](file, True, file.with_suffix(".mp3"))
+        playback_test(worker, file)
         with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as dst:
             worker["run"](
                 [
@@ -252,9 +289,17 @@ def setup(action):
     if original != html["patch"](trusted(html["BACKUP"]).decode()).encode():
         raise ValueError("Expected installed v29 HTML script")
     modified = patch(original.decode()).encode()
-    if current not in (original, modified):
-        raise ValueError("Archive changed since backup; refusing overwrite")
-    target = original if action == "rollback" else modified
+    if action == "upgrade-worker":
+        # Names and trace may be installed on top of media. Never rewrite
+        # the exporter or its backups in this mode.
+        hook = f"_toplyte_media = _toplyte_runpy.run_path({str(WORKER)!r})['Playback']()"
+        if not saved or not WORKER.exists() or current.decode().splitlines().count(hook) != 1:
+            raise ValueError("Expected installed playback worker")
+        target = current
+    else:
+        if current not in (original, modified):
+            raise ValueError("Archive changed since backup; refusing overwrite")
+        target = original if action == "rollback" else modified
     subprocess.run(
         ["/bin/bash", "-n"],
         input=target,
@@ -288,7 +333,7 @@ def setup(action):
             ) from None
         except (subprocess.SubprocessError, KeyError, ValueError) as exc:
             raise ValueError("FFmpeg/FFprobe self-test failed: " + type(exc).__name__) from None
-        configure_cache(cache, install=action == "install")
+        configure_cache(cache, install=action in ("install", "upgrade-worker"))
         if action == "check":
             return
         if not saved:
@@ -306,10 +351,15 @@ def setup(action):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["check", "install", "rollback"])
+    parser.add_argument(
+        "action", choices=["check", "install", "rollback", "upgrade-worker", "selftest"]
+    )
     args = parser.parse_args()
     try:
-        setup(args.action)
+        if args.action == "selftest":
+            smoke()
+        else:
+            setup(args.action)
     except SyntaxError as exc:
         raise SystemExit(f"Unknown Python writer near line {exc.lineno}") from None
     except (StopIteration, IndexError, KeyError, subprocess.SubprocessError):
