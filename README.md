@@ -252,6 +252,28 @@ systemctl start --no-block spy-archive-drive.service
 `/usr/bin/python3 -I deploy/install_names.py rollback`. Откат влияет только на
 будущие снимки.
 
+### Диагностика сбоя полной копии Archive-v29
+
+Необязательный последний этап после установки дополнений. Запускать из
+доверенного каталога проекта под root, когда служба не выполняется:
+
+```bash
+/usr/bin/python3 -I deploy/archive_trace.py check && /usr/bin/python3 -I deploy/archive_trace.py install
+journalctl -u spy-archive-drive.service -g 'Archive trace:' -n 30 --no-pager
+```
+
+`check` не обращается к Google Диску. `install` сохраняет скрипт в
+`/usr/local/sbin/spy-archive-drive.before-trace`. Со следующего запуска в stderr
+видны этапы проверки дерева, подготовки списка файлов, выбора слота, сверки
+маркера, синхронизации и публикации. При сбое rclone указывается операция,
+код и предполагаемая категория по последним 32 КиБ новых записей лога; `unknown`
+означает, что причина не распознана. Сырые строки лога, пути и параметры
+в диагностику не копируются. `missing` и `different_or_extra` — только числа.
+`stage=publish` отмечает начало публикации, а не успех. Проверьте завершение
+службы и время последней проверенной копии в `/gdrive`. Команды проверки,
+повторных попыток, удаления и публикации не меняются. Перед любыми изменениями
+генератора сначала выполните `/usr/bin/python3 -I deploy/archive_trace.py rollback`.
+
 ### Встроенный Drive (сервисный аккаунт)
 
 Новые сообщения попадают в `drive_outbox` **в открытом виде** (медиа —
