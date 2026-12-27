@@ -14,6 +14,10 @@ from ui import MENU, UI
 
 COMBINED = f"{REF_CONNECT}/0/combined"
 
+# One row per outgoing message, regardless of repeated updates or later edits.
+OUTGOING_SQL = """from msgs m where m.t between %s and %s and m.author=m.u and m.expiry>%s
+    and exists(select from events e where e.msg=m.id and e.k='new')"""
+
 FORMS = {
     "plan": ("Тариф|Plan", "RU / EN / days / Stars"),
     "toggle": ("Публикация тарифа|Publish plan", "ID / 1=ON 0=OFF"),
@@ -853,16 +857,12 @@ class Admin(UI):
         current = now()
         today = day_start(current)
         start = today - 6 * D
-        # Count each archived outgoing message once, even if its new event
-        # was retried. An edit without an observed original is not a send.
         daily = {
             r["day"]: r
             for r in self.q(
-                """select (m.t - %s) / 86400 as day, count(*) sent,
-               count(distinct m.u) filter(where m.t >= %s) senders
-               from msgs m where m.t between %s and %s and m.author=m.u and m.expiry>%s
-               and exists(select from events e where e.msg=m.id and e.k='new')
-               group by 1""",
+                f"""select (m.t - %s) / 86400 as day, count(*) sent,
+                    count(distinct m.u) filter(where m.t >= %s) senders
+                    {OUTGOING_SQL} group by 1""",
                 start,
                 today,
                 start,
@@ -997,6 +997,10 @@ class Admin(UI):
                 from payments where u=%s""",
             uid,
         )
+        current = now()
+        sent = self.val(
+            f"select count(*) {OUTGOING_SQL} and m.u=%s", day_start(current), current, current, uid
+        )
         refs = self.referral_totals(uid)
         sponsor = account["sponsor"]
         source = (
@@ -1020,6 +1024,8 @@ class Admin(UI):
                 else "Подключение · нет|Connection · offline"
             ),
             self.tr("Первое подключение · |First connection · ") + date(account["trial"]),
+            self.tr("💬 Отправлено сегодня (МСК) · |💬 Sent today (Moscow time) · ")
+            + f"{sent:,}".replace(",", " "),
         ]
         if account["blocked"]:
             details.append(
@@ -1109,6 +1115,12 @@ class Admin(UI):
                     ["admin", "preview", "access", f"{uid}/block/7/admin"],
                 ),
             ]
+        )
+        keys.append(
+            (
+                "🔄 Обновить|🔄 Refresh",
+                ["admin", "person", uid, directory_page, parent, referral_page, from_leaders],
+            )
         )
         return self.say("\n".join(details), keys, raw=True, heading=True)
 

@@ -64,6 +64,9 @@ def test_invitee_pages_and_search(b):
     text = b.out[-1][1]["text"]
     assert "Пользователь · 11" in text and "Заблокирован до" in text
     assert "Уведомления приостановлены" in text
+    assert "Отправлено сегодня (МСК) · 0" in text
+    b.clock[0] += 60
+    click(b, 3, "🔄 Обновить")
     click(b, 3, "‹ Назад")
     assert "2 / 2" in b.out[-1][1]["text"]
     click(b, 3, "←")
@@ -85,6 +88,7 @@ def test_referral_access(b):
         b.panel("invitees", 3, 0, 0)
         b.wizard("search", "3")
         assert "PrivateProfile" not in str(b.out) and "Invitees" not in str(b.out)
+        assert "Sent today" not in str(b.out) and "Отправлено сегодня" not in str(b.out)
 
 
 def combined(b):
