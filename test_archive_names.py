@@ -74,3 +74,43 @@ def test_setup_with_media(tmp_path, monkeypatch):
     ]:
         with pytest.raises(ValueError):
             names.patch(invalid)
+
+
+def test_v29_account_files_after_cursor_closed(b, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(archive_html, "HELPER", archive_html.SOURCE.resolve())
+    b.q("insert into handles values(1,%s,%s)", b.handle_key("Test_User"), enc("Test_User"))
+    original = (
+        archive_html.patch(SOURCE)
+        .replace('f"{who} [{int(p)}]"', 'f"{label(who)} [{int(p)}]"')
+        .replace(
+            "_toplyte_view.finish()",
+            """_toplyte_view.finish()
+cur=list(cur)
+for u in (1,2,3):
+    folder=Path(f"User {int(u)}")
+    folder.mkdir(exist_ok=True)
+    (folder/'summary').write_text(f'владелец User {u}')""",
+        )
+    )
+
+    class Rows(list):
+        connection = b.con
+
+    script = names.patch(original)
+    program = script.split("<<'PY'\n")[1].split("\nPY\n")[0]
+    exec(
+        program.replace("with ExitStack()", "cur=Rows(cur)\nwith ExitStack()"),
+        {"Rows": Rows, "label": str},
+    )
+    assert Path("@Test_User/summary").read_text() == "владелец User 1"
+    assert Path("@Test_User/A [2]/chat.html").exists()
+    assert not Path("User 1").exists()
+    assert Path("User 2/summary").exists() and Path("User 3/summary").exists()
+    for bad in [
+        'other=Path(f"User {int(u)}")',
+        'folder=Path(f"User {int(u)}")/"other"',
+        'folder=Path(f"User {int(u)}")\n    extra=Path(f"User {int(u)}")',
+    ]:
+        with pytest.raises(ValueError):
+            names.patch(original.replace('folder=Path(f"User {int(u)}")', bad))
