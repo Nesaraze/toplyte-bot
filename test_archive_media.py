@@ -375,3 +375,31 @@ def test_worker_only_upgrade(host, tmp_path, monkeypatch):
     assert installer.SCRIPT.read_bytes() == script
     assert installer.BACKUP.read_text() == host
     assert installer.WORKER.read_bytes() == b"new"
+
+
+def test_sequential_scan_does_not_evict_next_hit(tmp_path, playback, monkeypatch):
+    monkeypatch.setattr(media, "MAX_CACHE", 2)
+
+    def fake(src, voice, target, force=False):
+        target.write_bytes(src.read_bytes())
+
+    monkeypatch.setattr(media, "convert", fake)
+
+    def scan(items):
+        worker = media.Playback()
+        for name in items:
+            src = tmp_path / name
+            src.write_bytes(name.encode())
+            result = worker.get(src, True, tmp_path / "out")
+            worker.stats[result] += 1
+            assert (tmp_path / "out").read_text() == name
+            (tmp_path / "out").unlink()
+        worker.finish()
+        return worker
+
+    assert scan("ab").cache_size == 2
+    assert scan("cab").stats["reused"] == 2
+    assert scan("abc").stats["reused"] == 2
+    assert scan("ac").cache_size == 1
+    assert scan("ac").cache_size == 2
+    assert scan("ac").stats["reused"] == 2

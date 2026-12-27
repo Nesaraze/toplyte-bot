@@ -238,6 +238,14 @@ def staging_file(parent):
         folder.rmdir()
 
 
+def copy_digest(source, dest):
+    h = hashlib.sha256()
+    while block := source.read(MIB):
+        h.update(block)
+        dest.write(block)
+    return h.hexdigest()
+
+
 class Playback:
     def __init__(self):
         self.stats = dict(converted=0, reused=0, failed=0, retries=0, deferred=0, missing=0)
@@ -263,6 +271,8 @@ class Playback:
             self.cache[path.name[:64]] = (info.st_mtime, info.st_size, path)
             self.cache_size += info.st_size
         self.trim(0)
+        self.unseen = set(self.cache)
+        self.pressure = False
 
     def warn(self, stage, exc):
         if stage not in self.warned:
@@ -285,10 +295,13 @@ class Playback:
         key = hashlib.sha256(("v1:" + str(voice) + digest(file)).encode()).hexdigest()
         if key in self.cache:
             _, size, hit = self.cache[key]
-            if digest(hit) == hit.name[65:]:
+            self.unseen.discard(key)
+            if 0 < size <= MAX_OUTPUT:
                 with target.open("xb") as dest, hit.open("rb") as source:
-                    shutil.copyfileobj(source, dest)
-                return "reused"
+                    actual = copy_digest(source, dest)
+                if actual == hit.name[65:]:
+                    return "reused"
+                target.unlink()
             hit.unlink()
             del self.cache[key]
             self.cache_size -= size
@@ -310,12 +323,13 @@ class Playback:
         try:
             size = target.stat().st_size
             if self.cache_size + size > MAX_CACHE:
-                self.trim(size)
-            if shutil.disk_usage(CACHE).free > RESERVE + size:
-                hit = CACHE / (key + "-" + digest(target))
+                # A full sequential scan must not evict the next input just
+                # before it is needed. Reclaim obsolete entries after the scan.
+                self.pressure = True
+            elif shutil.disk_usage(CACHE).free > RESERVE + size:
                 with tempfile.NamedTemporaryFile(dir=CACHE) as tmp:
                     with target.open("rb") as src:
-                        shutil.copyfileobj(src, tmp)
+                        hit = CACHE / (key + "-" + copy_digest(src, tmp))
                     tmp.flush()
                     os.link(tmp.name, hit)
                 self.cache[key] = (hit.stat().st_mtime, size, hit)
@@ -384,6 +398,17 @@ class Playback:
             self.stats["failed"] += 1
 
     def finish(self):
+        if self.pressure:
+            for key in self.unseen:
+                _, size, hit = self.cache[key]
+                try:
+                    hit.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.warn("cache", exc)
+                else:
+                    del self.cache[key]
+                    self.cache_size -= size
+            self.unseen.clear()
         report = dict(self.stats, at=int(time.time()), seconds=int(self.spent))
         try:
             with tempfile.NamedTemporaryFile(dir=CACHE, mode="w") as tmp:

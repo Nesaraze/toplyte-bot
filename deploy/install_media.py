@@ -22,6 +22,7 @@ BACKUP = SCRIPT.with_name("spy-archive-drive.before-media")
 WORKER = SCRIPT.with_name("toplyte-archive-media.py")
 SOURCE = BASE / "archive_media.py"
 PREVIOUS_WORKERS = {
+    "e3b36f46a1c129f00c1803a3a284cdef0b344f184c17de31fcf5c554bcb1fb69",  # #37
     "6b6cec33e854911c2ab874b96045e0f99e24f354121d8496812c51e89e2b32f1",  # #27
     "251087cd8c28987ae415d87f570eb79565c694ef55a421041ff703de57eddaf4",  # #25
     "eb692ff20be7adcae5a9d7670f6e4a28702be387a1d39c470e1a52dba79082b9",  # #26

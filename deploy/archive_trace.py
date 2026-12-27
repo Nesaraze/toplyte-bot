@@ -1,6 +1,7 @@
 """Install privacy-safe stage diagnostics for the external v29 snapshot service."""
 
 import argparse
+import json
 import os
 import runpy
 import stat
@@ -118,24 +119,111 @@ def check_pacing_flags():
         raise ValueError("Installed rclone lacks request pacing flags")
 
 
+TRANSFER = Path(__file__).with_name("archive_transfer.py")
+PREVIOUS = '    rc cat "$prev/COMPLETE.sha256" >previous'
+# Reading the small marker itself can be slow on Drive. Only substitute the
+# local byte-identical copy when Drive supplies a matching SHA-256 and size.
+# Old remotes/versions without SHA-256 retain the full readback.
+MARKER = r"""    if rc lsjson "$prev/COMPLETE.sha256" --stat --hash-type SHA256 >previous-meta.json &&
+        /usr/bin/python3 -I - "$state/$last.sha" <<'TOPLYTE_MARKER'
+import hashlib, json, sys
+from pathlib import Path
+try:
+    info = json.loads(Path('previous-meta.json').read_bytes())
+    local = Path(sys.argv[1])
+    with local.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    ok = (info.get('IsDir') is False and info['Size'] == local.stat().st_size
+          and info['Hashes']['sha256'] == digest)
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    ok = False
+sys.exit(0 if ok else 1)
+TOPLYTE_MARKER
+    then
+        cp -- "$state/$last.sha" previous
+    else
+        rc cat "$prev/COMPLETE.sha256" >previous
+    fi"""
+
+
+def optimized(traced, worker):
+    compile(worker, "<archive-transfer>", "exec", dont_inherit=True)
+    sync = status["SYNC"] + " --drive-chunk-size 16M"
+    old = 'echo "Archive trace: stage=sync" >&2\n' + sync + "\n"
+    if traced.count(old) != 1 or traced.count(PREVIOUS + "\n") != 1 or "TOPLYTE_TRANSFER" in worker:
+        raise ValueError("Unexpected bulk sync or marker layout")
+    new = (
+        """echo "Archive trace: stage=sync optimized tps=3" >&2
+    /usr/bin/python3 -I - "$d/drive.conf" "$dst" <<'TOPLYTE_TRANSFER' || exit 1
+"""
+        + worker
+        + "\nTOPLYTE_TRANSFER\n"
+    )
+    return traced.replace(PREVIOUS + "\n", MARKER + "\n").replace(old, new)
+
+
+def smoke(worker):
+    # Real local rclone, isolated from the production remote/configuration.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        base = Path(folder)
+        src = base / "tree"
+        dst = base / "dst"
+        (src / "@Test").mkdir(parents=True)
+        (dst / "User 1").mkdir(parents=True)
+        (src / "@Test/a.bin").write_bytes(b"unchanged")
+        (dst / "User 1/a.bin").write_bytes(b"unchanged")
+        (src / "index.html").write_bytes(b"new")
+        (dst / "index.html").write_bytes(b"old")
+        (dst / "obsolete").touch()
+        program = worker.replace("/var/lib/spy-drive-status/transfer.json", "progress.json")
+        if program == worker:
+            raise ValueError("Unexpected progress layout")
+        for attempt in range(2):
+            subprocess.run(
+                ["/usr/bin/python3", "-I", "-", "/dev/null", "dst"],
+                input=program.encode(),
+                cwd=base,
+                env={"PATH": "/usr/bin:/bin", "HOME": folder},
+                timeout=30,
+                check=True,
+                stderr=subprocess.DEVNULL,
+            )
+            stats = json.loads((base / "progress.json").read_bytes())
+            if files(src) != files(dst) or stats.get("bytes") != (0 if attempt else 3):
+                raise ValueError("Local rclone verification failed")
+
+
+def files(root):
+    return {f.relative_to(root): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+
+
 def setup(action):
     if os.geteuid() != 0:
         raise ValueError("Run as root")
     current = trusted(SCRIPT)
     info = SCRIPT.stat()
     saved = BACKUP.exists() or BACKUP.is_symlink()
-    if not saved and action in ("rollback", "pace", "unpace"):
+    if not saved and action in ("rollback", "pace", "unpace", "optimize"):
         raise ValueError("No trace backup")
     original = trusted(BACKUP) if saved else current
     traced = patch(original.decode())
     modified = traced.encode()
     limited = pace(traced).encode()
-    if current not in (original, modified, limited):
+    fast = None
+    if action == "optimize" or b"TOPLYTE_TRANSFER" in current:
+        worker = trusted(TRANSFER).decode()
+        fast = optimized(traced, worker).encode()
+    if current not in (original, modified, limited, fast):
         raise ValueError("Script changed since backup; refusing overwrite")
-    if action in ("pace", "unpace") and current == original:
+    if action in ("pace", "unpace", "optimize") and current == original:
         raise ValueError("Install trace before changing request pacing")
     if action == "rollback":
         target = original
+    elif action == "optimize":
+        smoke(worker)
+        target = fast
     elif action == "pace":
         check_pacing_flags()
         target = limited
@@ -143,7 +231,7 @@ def setup(action):
         target = modified
     else:
         # Reinstalling diagnostics must not silently remove an active limit.
-        target = limited if current == limited else modified
+        target = current if current in (limited, fast) else modified
     subprocess.run(
         ["/bin/bash", "-n"],
         input=target,
@@ -162,7 +250,9 @@ def setup(action):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["check", "install", "rollback", "pace", "unpace"])
+    parser.add_argument(
+        "action", choices=["check", "install", "rollback", "pace", "unpace", "optimize"]
+    )
     args = parser.parse_args()
     try:
         setup(args.action)
