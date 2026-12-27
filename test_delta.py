@@ -342,3 +342,26 @@ def test_drive_navigation(b, spool, monkeypatch):
     b.context(1)
     b.gdrive("archives")
     assert "KiB" not in str(b.out[-1])
+
+
+def test_pending_zip_is_not_rehashed_until_receipt_changes(b, spool, monkeypatch):
+    (spool / "hourly").touch()
+    setup(b)
+    event(b, text="one")
+    delta.prepare(b)
+    good = delta.digest(delta.PENDING)
+    ack = spool / "minute.json"
+    ack.write_text(json.dumps(dict(at=now(), sha="0" * 64)))
+    calls = []
+
+    def digest(path):
+        calls.append(path)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(delta, "digest", digest)
+    for _ in range(12):
+        assert not delta.acknowledge(b)
+    assert len(calls) == 1
+    ack.write_text(json.dumps(dict(at=now(), sha=good)))
+    assert delta.acknowledge(b) and len(calls) == 2
+    assert not delta.PENDING.exists()

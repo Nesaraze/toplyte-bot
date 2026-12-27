@@ -51,10 +51,13 @@ def read(name):
                     (
                         k in ("at", "attempt", "checked", "count", "size", "free", "total")
                         or (name == "media" and k in MEDIA_FIELDS)
+                        or (name == "transfer" and k in TRANSFER_FIELDS)
                     )
                     and type(v) is int
                     and 0 <= v < 2**64
                 ):
+                    result[k] = v
+                elif name == "transfer" and k == "phase" and v in ("sync", "failed", "transferred"):
                     result[k] = v
                 elif k == "recent" and isinstance(v, list):
                     result[k] = [
@@ -234,6 +237,66 @@ def monitor_inventory(bot, inv):
             incident(bot, "inventory", "incomplete", attempt=attempt)
 
 
+TRANSFER_FIELDS = {
+    "bytes",
+    "totalBytes",
+    "transfers",
+    "totalTransfers",
+    "speed",
+    "checks",
+    "renames",
+    "deletes",
+    "errors",
+    "limits",
+}
+
+
+def transfer_status(tr, live=False):
+    data = read("transfer")
+    phase = data.get("phase")
+    age = now() - data.get("at", 0)
+    if not phase or age < 0 or (live and (age > 90 or phase != "sync")):
+        return ""
+    rows = []
+    if not live:
+        rows.append(tr("Последний замер rclone|Last rclone sample") + " · " + stamp(data["at"]))
+    if live and not data.get("totalTransfers"):
+        rows.append(tr("Сверка и перемещение файлов|Comparing and moving files"))
+    elif "totalTransfers" in data:
+        done = data.get("transfers", 0)
+        total = data["totalTransfers"]
+        size = data.get("totalBytes", 0)
+        amount = data.get("bytes", 0)
+        rows.append(
+            tr("Файлы|Files")
+            + f" · {done}/{total} · "
+            + tr("осталось|left")
+            + f" {max(0, total - done)}"
+        )
+        rows.append(
+            size_label(amount)
+            + " / "
+            + size_label(size)
+            + (f" · {min(100, amount * 100 // size)}%" if size else "")
+        )
+        if live:
+            rows.append(
+                tr("Скорость|Speed") + " · " + size_label(data.get("speed", 0)) + tr("/с|/s")
+            )
+        else:
+            rows.append(
+                tr("Проверено|Checks")
+                + f" · {data.get('checks', 0)} · "
+                + tr("перемещено|moved")
+                + f" · {data.get('renames', 0)}"
+            )
+    if data.get("limits"):
+        rows.append(tr("⚠️ Ограничение запросов Drive|⚠️ Drive rate limit"))
+    if not live and phase == "failed":
+        rows.append(tr("⚠️ Передача не завершена|⚠️ Transfer failed"))
+    return "\n".join(rows)
+
+
 def playback_status(tr):
     data = read("media")
     if not MEDIA_FIELDS.issubset(data):
@@ -411,7 +474,12 @@ def drive_page(bot, action):
     inv = read("inventory")
     hourly = (drive_delta.ROOT / "hourly").is_file()
     if action == "diagnostics":
-        details = [drive_delta.summary(bot), inventory(tr), playback_status(tr)]
+        details = [
+            drive_delta.summary(bot),
+            inventory(tr),
+            playback_status(tr),
+            transfer_status(tr),
+        ]
         return drive_status.report(tr, t, "\n".join(filter(None, details)))
     if action == "settings":
         return (
@@ -495,6 +563,8 @@ def drive_page(bot, action):
                 }[state]
             )
         )
+    if state == "running" and (progress := transfer_status(tr, live=True)):
+        lines.append(progress)
     if hourly:
         left = 3600 - t % 3600
         lines.append(

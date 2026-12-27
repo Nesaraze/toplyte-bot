@@ -77,8 +77,18 @@ def acknowledge(bot):
         return True
     ack = receipt()
     sha = ack.get("sha")
-    if not sha or digest(PENDING) != sha:
+    if not sha:
         return False
+    # The minute worker polls every five seconds. Cache only a negative
+    # comparison; an acknowledgement always requires a fresh SHA-256 match.
+    info = PENDING.stat()
+    mismatch = (sha, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if getattr(bot, "_pending_mismatch", None) == mismatch:
+        return False
+    if digest(PENDING) != sha:
+        bot._pending_mismatch = mismatch
+        return False
+    bot._pending_mismatch = None
     with zipfile.ZipFile(PENDING) as z:
         items = json.loads(z.read("manifest.json"))["items"]
     with bot.con.transaction():
@@ -184,7 +194,9 @@ def prepare(bot):
             z.writestr(
                 "manifest.json",
                 json.dumps(
-                    dict(version=1, created=now(), items=items), ensure_ascii=False, indent=2
+                    dict(version=1, created=now(), items=items),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
                 ),
                 compress_type=zipfile.ZIP_DEFLATED,
             )
