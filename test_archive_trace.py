@@ -101,3 +101,55 @@ def test_trace_rejects_unknown_layout():
     for bad in (SOURCE.replace("slot=A", "slot=B"), SOURCE + trace.RC + "\n", trace.patch(SOURCE)):
         with pytest.raises(ValueError):
             trace.patch(bad)
+
+
+def test_pacing_upgrade(tmp_path, monkeypatch):
+    for key in ["SCRIPT", "BACKUP"]:
+        monkeypatch.setattr(trace, key, tmp_path / key)
+    monkeypatch.setattr(trace.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(trace, "trusted", Path.read_bytes)
+    monkeypatch.setattr(trace, "atomic", lambda path, data, *args: path.write_bytes(data))
+    trace.SCRIPT.write_text(SOURCE)
+    with pytest.raises(ValueError, match="No trace backup"):
+        trace.setup("pace")
+    trace.setup("install")
+    traced = trace.SCRIPT.read_text()
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: b"--tpslimit-burst int")
+    with pytest.raises(ValueError, match="lacks"):
+        trace.setup("pace")
+    assert trace.SCRIPT.read_text() == traced
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *a, **kw: b"--tpslimit float\n --tpslimit-burst int"
+    )
+    trace.setup("pace")
+    limited = trace.SCRIPT.read_text()
+    assert limited.count("--tpslimit 3 --tpslimit-burst 1") == 1
+    assert "--transfers 2 --checkers 3" in limited
+    assert [
+        s for s in limited.splitlines() if "stage=sync" not in s and "rc sync tree" not in s
+    ] == [s for s in traced.splitlines() if "stage=sync" not in s and "rc sync tree" not in s]
+    trace.setup("pace")
+    trace.setup("install")
+    assert trace.SCRIPT.read_text() == limited and trace.BACKUP.read_text() == SOURCE
+    for fail in ("yes", "no"):
+        proc = subprocess.run(
+            ["/bin/bash", trace.SCRIPT],
+            cwd=tmp_path,
+            env={"PATH": "/usr/bin:/bin", "FAIL": fail},
+            text=True,
+            capture_output=True,
+        )
+        assert "stage=sync tps=3 burst=1 transfers=2 checkers=3" in proc.stderr
+        if fail == "yes":
+            assert (
+                proc.returncode == 1
+                and "reason=rate_limit" in proc.stderr
+                and "stage=publish" not in proc.stderr
+            )
+        else:
+            assert proc.returncode == 0 and "stage=publish" in proc.stderr
+    trace.setup("unpace")
+    assert trace.SCRIPT.read_text() == traced
+    trace.setup("pace")
+    trace.setup("rollback")
+    assert trace.SCRIPT.read_text() == SOURCE
