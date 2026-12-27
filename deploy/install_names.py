@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import hashlib
 import inspect
 import os
 import re
@@ -24,12 +25,32 @@ class _ToplyteFolders:
         self.names = {}
         self.used = set()
 
-    def __call__(self, cur, uid):
+    @staticmethod
+    def _decode(blob):
         import json
         import os
-        import re
 
-        from cryptography.fernet import Fernet, InvalidToken
+        from cryptography.fernet import Fernet, InvalidToken, MultiFernet
+
+        # The v29 writer may load its configuration directly, without exporting
+        # DATA_KEY. Reuse its initialized cipher, never copy or log the key.
+        ciphers = {
+            id(obj): obj for obj in globals().values() if isinstance(obj, (Fernet, MultiFernet))
+        }
+        try:
+            if len(ciphers) == 1:
+                cipher = next(iter(ciphers.values()))
+            elif key := os.environ.get("DATA_KEY"):
+                cipher = Fernet(key.encode())
+            else:
+                return None
+            return json.loads(cipher.decrypt(bytes(blob)))
+        except (InvalidToken, ValueError, TypeError):
+            return None
+
+    def __call__(self, cur, uid):
+        import re
+        import sys
 
         if uid in self.names:
             return self.names[uid]
@@ -40,14 +61,15 @@ class _ToplyteFolders:
             row = lookup.fetchone()
         blob = row.get("username") if isinstance(row, dict) else row[0] if row else None
         if blob:
-            cipher = Fernet(os.environ["DATA_KEY"].encode())
-            try:
-                name = json.loads(cipher.decrypt(bytes(blob)))
-            except (InvalidToken, ValueError):
-                name = None
+            name = self._decode(blob)
+            if name is None and not getattr(self, "warned", False):
+                print("Archive names: username unavailable, using ID", file=sys.stderr)
+                self.warned = True
             if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_]{1,32}", name):
                 # A handle can be reassigned during a long export.
                 if name.lower() not in self.used:
+                    if not self.used:
+                        print("Archive names: username resolved", file=sys.stderr)
                     self.used.add(name.lower())
                     folder = "@" + name
         self.names[uid] = folder
@@ -115,6 +137,19 @@ def patch(source):
     return "\n".join([*lines[:start], *code, *lines[end:]])
 
 
+# Versions 31 and 32 embedded the same helper. Accept only that exact helper
+# and require the rest of the installed script to match the backup-derived patch.
+PREVIOUS_HELPER = "3e98e523820ddd2b732bd27db104affb66d258147fb2e8c3c0f139b5f5a06fa5"
+
+
+def previous_install(current, modified):
+    prefix, marker, suffix = modified.partition(inspect.getsource(_ToplyteFolders).encode())
+    if not marker or not current.startswith(prefix) or not current.endswith(suffix):
+        return False
+    previous = current[len(prefix) : -len(suffix)]
+    return hashlib.sha256(previous).hexdigest() == PREVIOUS_HELPER
+
+
 def setup(action):
     if os.geteuid() != 0:
         raise ValueError("Run as root")
@@ -125,7 +160,7 @@ def setup(action):
         raise ValueError("No names backup")
     original = trusted(BACKUP) if saved else current
     modified = patch(original.decode()).encode()
-    if current not in (original, modified):
+    if current not in (original, modified) and not previous_install(current, modified):
         raise ValueError("Archive changed since backup; refusing overwrite")
     target = original if action == "rollback" else modified
     subprocess.run(
