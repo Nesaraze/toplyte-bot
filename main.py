@@ -11,6 +11,7 @@ import psycopg
 from admin import Admin
 from core import LOCAL, APIError, D, admin_ids, api, db, dec, enc, migrate, now, token
 from gdrive import DriveBusy, DriveMissing
+from panel_access import panel
 from ui import HIDDEN, MENU, PUBLIC
 
 logger = logging.getLogger("spy")
@@ -209,6 +210,8 @@ class Bot(Admin):
                 return
             if r["state"] or r["muted"]:
                 self.q("update users set state=null,muted=false where u=%s", u)
+            if not cb and cmd == "panel_stop":
+                return panel(self, [cmd])
             if cb:
                 blob = self.val(
                     "delete from buttons where u=%s and id=%s and expires>%s returning action",
@@ -266,6 +269,8 @@ class Bot(Admin):
                         or 0
                     )
                 act = ["admin", "gift_choose", target] if dec(r["state"])[0] >= now() else ["stale"]
+            elif cmd == "panel" and not m.get("forward_origin"):
+                act = [cmd]
             elif cmd == "start" and arg.startswith("gold_"):
                 act = ["claim", arg[5:]]
             elif cmd == "replytest" and self.admin:
@@ -299,6 +304,8 @@ class Bot(Admin):
                 return
             try:
                 with self.con.transaction():
+                    if act[0] in ("panel", "panel_stop", "panel_confirm"):
+                        return panel(self, act)
                     if act[0] == "input":
                         return self.input(*act[1:])
                     if act[0] == "ads":
