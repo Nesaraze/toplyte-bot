@@ -1,0 +1,19 @@
+[Unit]
+Description=Toplyte read-only Telegram archive
+After=network.target postgresql.service toplyte-spy.service
+
+[Service]
+User=toplytespy
+WorkingDirectory=/opt/toplyte-spy
+EnvironmentFile=/etc/toplyte-spy/bot.env
+ExecStart=/opt/toplyte-spy/.venv/bin/gunicorn --bind 127.0.0.1:8765 --workers 2 --threads 2 --timeout 150 panel_server:application
+Restart=on-failure
+RestartSec=5
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
