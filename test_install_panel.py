@@ -56,7 +56,7 @@ def test_unit_runs_gunicorn_with_panel_env():
 
 @pytest.fixture
 def host(tmp_path, monkeypatch):
-    for key in ("SITE", "ENV", "SETTINGS", "DROP", "HOOK", "UNITS", "WEB"):
+    for key in ("SITE", "ENV", "SETTINGS", "DROP", "HOOK", "UNITS", "WEB", "LIVE"):
         monkeypatch.setattr(ip, key, tmp_path / key)
     monkeypatch.setattr(ip, "REPO", Path(ip.__file__).resolve().parents[1])
     monkeypatch.setattr(ip.os, "geteuid", lambda: 0)
@@ -119,6 +119,27 @@ def test_install_rejects_foreign_subdomain_site(host, monkeypatch):
     monkeypatch.setattr(ip, "run", _nginx(ip._base_run, other))
     with pytest.raises(ValueError, match="Another Nginx site"):
         ip.install(HOST, None)
+
+
+def test_install_reuses_certificate_from_removed_panel(host, monkeypatch, tmp_path):
+    # remove_panel.sh deletes the Nginx site but leaves the certificate behind.
+    live = tmp_path / "live" / HOST
+    live.mkdir(parents=True)
+    monkeypatch.setattr(ip, "LIVE", tmp_path / "live")
+    ip.install(HOST, None)
+    assert ("certbot", "certificates", "--cert-name", HOST) in host
+    assert ip.SITE.read_text() == ip.site(HOST, True)
+
+
+def test_install_refuses_unmanaged_certificate(host, monkeypatch, tmp_path):
+    # Anything that is not a plain root-owned Certbot directory is refused.
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / HOST).write_text("not a directory")
+    monkeypatch.setattr(ip, "LIVE", live)
+    with pytest.raises(ValueError, match="unmanaged certificate"):
+        ip.install(HOST, None)
+    assert ("certbot", "certificates", "--cert-name", HOST) not in host
 
 
 def test_install_rejects_busy_port(host, monkeypatch):
