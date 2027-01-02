@@ -84,6 +84,9 @@ let accounts = [],
   req = 0,
   toastTimer,
   loading = false;
+let drive = false,
+  version = null,
+  cursor = null;
 let demo,
   token = new URLSearchParams(location.hash.slice(1)).get("tgWebAppData");
 if (location.hash) history.replaceState(null, "", location.pathname);
@@ -124,7 +127,9 @@ async function api(op, params = {}) {
     throw Error("Нет доступа");
   }
   if (!r.ok) throw Error("Не удалось загрузить данные. Попробуйте ещё раз.");
-  return op === "media" || op === "avatar" ? r.blob() : r.json();
+  return op === "media" || op === "drive_media" || op === "avatar"
+    ? r.blob()
+    : r.json();
 }
 const showError = (e) => notify(e.message);
 function clearMedia() {
@@ -177,7 +182,7 @@ function details() {
   const photos = items.filter((m) => m.kind === "photo" && !m.locked);
   const media = items.filter((m) => m.kind).length;
   $("#details").innerHTML =
-    `<header>Информация ${btn("x", "Закрыть", "close")}</header><div class="profile">${avatar(chat, 92)}<h2>${esc(title(chat))}</h2><span>${esc(handle(chat))}</span></div><div class="metrics"><div><b>${chat.n.toLocaleString("ru")}</b>Сообщений</div><div><b>${media}${more ? "+" : ""}</b>Медиа</div></div><div class="block">${["photo", "video", "voice", "edited", "deleted"].map((k, i) => `<button class="line ${filter === k ? "on" : ""}" data-filter="${k}">${icon(["image", "video", "mic", "pencil", "trash-2"][i])}${filters[k]}<span class="spacer"></span><b>${items.filter((m) => match(m, k)).length}${more ? "+" : ""}</b>${icon("chevron-right")}</button>`).join("")}</div><div class="block"><div class="row" style="padding:0"><h3>Последние фото</h3><span class="spacer"></span><button class="link" data-filter="photo">Все</button></div><div class="gallery">${photos
+    `<header>Информация ${btn("x", "Закрыть", "close")}</header><div class="profile">${avatar(chat, 92)}<h2>${esc(title(chat))}</h2><span>${esc(handle(chat))}</span></div><div class="metrics"><div><b>${drive ? items.length + (more ? "+" : "") : chat.n.toLocaleString("ru")}</b>Сообщений</div><div><b>${media}${more ? "+" : ""}</b>Медиа</div></div><div class="block">${["photo", "video", "voice", "edited", "deleted"].map((k, i) => `<button class="line ${filter === k ? "on" : ""}" data-filter="${k}">${icon(["image", "video", "mic", "pencil", "trash-2"][i])}${filters[k]}<span class="spacer"></span><b>${items.filter((m) => match(m, k)).length}${more ? "+" : ""}</b>${icon("chevron-right")}</button>`).join("")}</div><div class="block"><div class="row" style="padding:0"><h3>Последние фото</h3><span class="spacer"></span><button class="link" data-filter="photo">Все</button></div><div class="gallery">${photos
       .slice(0, 6)
       .map(
         (m) =>
@@ -219,7 +224,11 @@ function applyFilter() {
   async function scan() {
     for (
       let n = 0;
-      n < 10 && more && version === scanVersion && !items.some(matches);
+      !drive &&
+      n < 10 &&
+      more &&
+      version === scanVersion &&
+      !items.some(matches);
       n++
     ) {
       if (loading) return;
@@ -267,10 +276,17 @@ async function load(older = false, refresh = false) {
   const id = ++seq;
   loading = true;
   try {
-    const data = await api("history", {
-      before: older ? items.at(-1)?.id : null,
+    const data = await api(drive ? "drive" : "history", {
+      before: older ? (drive ? cursor : items.at(-1)?.id) : null,
+      version,
     });
     if (id !== seq) return;
+    if (drive) {
+      cursor = data.cursor;
+      version = data.version;
+      $("#snapshot").textContent =
+        `Копия · ${stamp(data.at)} ${time(data.at)} МСК`;
+    }
     if (refresh && items.length) {
       const overlap = items.findIndex((m) => m.id === data.items.at(-1)?.id);
       if (overlap !== -1 && data.more) {
@@ -289,11 +305,28 @@ async function load(older = false, refresh = false) {
         (refresh &&
           hist.scrollHeight - hist.scrollTop - hist.clientHeight > 80),
     );
+  } catch (e) {
+    if (id !== seq) return;
+    if (!drive) throw e;
+    if (!older) $("#snapshot").textContent = "Копия недоступна";
+    if (!older)
+      hist.innerHTML =
+        '<div class="empty">Не удалось открыть проверенную копию этого диалога.<br><button class="link" data-action="reloadCopy">Повторить</button></div>';
+    else notify("Копия изменилась или недоступна. Обновите снимок.");
   } finally {
     if (id === seq) loading = false;
   }
 }
-async function openChat(c, enter = true) {
+async function openChat(c, enter = true, fromDrive = false) {
+  drive = fromDrive;
+  version = cursor = null;
+  $("#source").hidden = !c || !(demo || document.body.dataset.drive);
+  $("#snapshot").textContent = drive ? "Читаю копию…" : "";
+  for (const b of document.querySelectorAll("[data-source]"))
+    b.setAttribute(
+      "aria-pressed",
+      String((b.dataset.source === "drive") === drive),
+    );
   seq++;
   scanVersion++;
   loading = false;
@@ -333,7 +366,8 @@ async function refresh(manual = false) {
     chat = selected;
     list();
     top();
-    if (!loading) await load(false, true);
+    if (manual && drive && !loading) return openChat(chat, false, true);
+    if (!loading && !drive) await load(false, true);
   }
   status();
   if (manual) notify("Диалоги обновлены");
@@ -536,7 +570,10 @@ async function preview(m) {
   if (!src(m)) {
     dialog(name, "Загрузка…");
     try {
-      const blob = await api("media", { id: m.id });
+      const blob = await api(drive ? "drive_media" : "media", {
+        id: m.id,
+        version,
+      });
       if (!modal.open || !items.includes(m)) return;
       if (urls.size >= 8) {
         const oldest = urls.keys().next().value;
@@ -569,7 +606,14 @@ async function click(e) {
   const el = e.target.closest("button");
   if (!el) return;
   const d = el.dataset;
-  if (d.p) return openChat(chats.find((c) => c.p === +d.p));
+  if (d.source && chat) return openChat(chat, true, d.source === "drive");
+  if (d.action === "reloadCopy" && chat) return openChat(chat, true, true);
+  if (d.p)
+    return openChat(
+      chats.find((c) => c.p === +d.p),
+      true,
+      drive,
+    );
   if (d.id) return preview(items.find((m) => m.id === +d.id));
   if (d.u) {
     modal.close();

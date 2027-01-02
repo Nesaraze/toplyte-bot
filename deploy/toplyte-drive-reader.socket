@@ -1,0 +1,12 @@
+# Toplyte managed Drive reader
+[Unit]
+Description=Private Toplyte archive reader socket
+[Socket]
+ListenStream=/run/toplyte-drive-reader.sock
+SocketGroup=toplyte-panel-reader
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

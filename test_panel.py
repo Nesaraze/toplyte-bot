@@ -47,7 +47,7 @@ def request(op="accounts", uid=3, status="200", **args):
     assert headers[0].startswith(status), headers[0]
     assert headers[1]["Cache-Control"] == "no-store"
     if status == "200":
-        return result if op in ("media", "avatar") else json.loads(result)
+        return result if op in ("media", "avatar", "drive_media") else json.loads(result)
     assert not result
 
 
