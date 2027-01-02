@@ -86,6 +86,48 @@ function historyFor(u, p) {
     .reverse();
 }
 export function demo({ op, u, p, before }) {
+  if (op === "directory") {
+    const t = Math.floor(Date.now() / 1000);
+    return [
+      "@alex_morozov",
+      "@maria_nvk",
+      "@daniil_v",
+      "@anna_smirnova",
+      "@ilya_kozlov",
+      "@sofi_orl",
+      "@mvolkov",
+      "@elena_pet",
+      "@alexkim",
+      "@vera_vs",
+      "@matvey_f",
+      "@olga_z",
+    ].map((name, i) => ({
+      name,
+      u: 804231657 + i * 62513791,
+      pic: [7, 4, 8, 0, 5, 2, 1, 6, 3][i],
+      joined: t - [84, 26, 47, 92, 34, 56, 33, 67, 80, 18, 10, 5][i] * 86400,
+      latest:
+        i === 11
+          ? null
+          : t -
+            [
+              60, 340, 680, 1920, 3780, 5050, 13000, 43000, 89000, 160000,
+              310000,
+            ][i],
+      chats: [12, 9, 6, 12, 4, 8, 12, 3, 9, 2, 1, 0][i],
+      sent: [38, 21, 14, 25, 9, 8, 4, 0, 0, 0, 0, 0][i],
+      connected: ![4, 7, 10].includes(i),
+      access:
+        i === 11
+          ? "empty"
+          : [4, 7, 10].includes(i)
+            ? "offline"
+            : [2, 5, 8, 9].includes(i)
+              ? "locked"
+              : "open",
+    }));
+  }
+  if (u >= 804231657) u = 1 + (((u - 804231657) / 62513791) % 3);
   if (op === "accounts")
     return accounts.map((a) => {
       const list = demo({ op: "chats", u: a.u });
