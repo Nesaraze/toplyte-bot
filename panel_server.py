@@ -1,4 +1,4 @@
-"""Read-only Telegram Mini App. No bot polling, writes or Google Drive access."""
+"""Read-only Telegram Mini App. No bot polling or writes. Optional isolated Drive reader."""
 
 import hashlib
 import hmac
@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import socket
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qsl
@@ -54,9 +55,14 @@ def authorized(raw):
 
 
 # Only explicitly enabled accounts with a current agreement and an active link.
-SCOPE = """ from msgs m join users u on u.u=m.u join consent a on a.u=m.u
- join links l on l.u=m.u and l.c=m.c and l.active
- where not u.blocked and a.policy=%s and m.t>=a.since and m.expiry>%s and m.u=any(%s) """
+ACCESS = """ from msgs m join users u on u.u=m.u join consent a on a.u=m.u
+ join links l on l.u=m.u and l.c=m.c and l.active"""
+CONDITIONS = (
+    """ where not u.blocked and a.policy=%s and m.t>=a.since and m.expiry>%s and m.u=any(%s) """
+)
+
+
+SCOPE = ACCESS + CONDITIONS
 
 
 def summary(row):
@@ -187,6 +193,10 @@ def query(con, data):
     p = data["p"]
     if type(p) is not int or not 0 < p < 2**63:
         raise ValueError
+    if op == "drive":
+        if not con.execute("select 1 " + SCOPE + " and m.p=%s limit 1", (*params, p)).fetchone():
+            raise PermissionError
+        return None
     if op == "history":
         before = data.get("before")
         if before is None:
@@ -207,7 +217,7 @@ def query(con, data):
             items=[dict(summary(r), edited=r["edited"], deleted=r["deleted"]) for r in rows[:PAGE]],
             more=len(rows) > PAGE,
         )
-    if op == "media":
+    if op in ("media", "drive_media"):
         mid = data["id"]
         if type(mid) is not int or not 0 < mid < 2**63:
             raise ValueError
@@ -228,12 +238,105 @@ def query(con, data):
     raise ValueError
 
 
+READER = Path("/run/toplyte-drive-reader.sock")
+
+
+def drive_request(data):
+    # The browser cannot specify a Drive path, file name, remote or slot.
+    before = data.get("before")
+    version = data.get("version")
+    if before is not None and (type(before) is not int or not 0 < before < 2**63):
+        raise ValueError
+    if (before is not None or data["op"] == "drive_media") and not version:
+        raise ValueError
+    if version and (not isinstance(version, str) or not re.fullmatch("[a-f0-9]{64}", version)):
+        raise ValueError
+    mid = data["id"] if data["op"] == "drive_media" else 0
+    payload = dict(u=data["u"], p=data["p"], mid=mid, before=before or 2**63 - 1, version=version)
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(110)
+        sock.connect(str(READER))
+        sock.sendall(json.dumps(payload).encode() + b"\n")
+        with sock.makefile("rb") as stream:
+            line = stream.readline(4 * 1024**2)
+            if not line.endswith(b"\n"):
+                raise RuntimeError
+            result = json.loads(line)
+            if result.get("error"):
+                raise RuntimeError
+            body = stream.read(32 * 1024**2 + 1) if mid else b""
+            if result.pop("size", None) != len(body) or (mid and not 0 < len(body) <= 32 * 1024**2):
+                raise RuntimeError
+            return result, body
+
+
+def drive_response(data):
+    # Avoid holding a database transaction across Drive I/O. Recheck the
+    # viewer, grant, connection and each message after the read, including
+    # revocations and expirations which happened while waiting for Google.
+    result, raw = drive_request(data)
+    if not authorized(data.get("token")):
+        raise PermissionError
+    with db() as con, con.transaction():
+        con.execute("set transaction read only")
+        con.execute("set local statement_timeout='5s'")
+        query(con, data)
+        media = data["op"] == "drive_media"
+        ids = [data["id"]] if media else [m["id"] for m in result["items"]]
+        rows = con.execute(
+            """select m.id,m.author,m.t,e.id event,e.media,e.saved,a.media_since """
+            + ACCESS
+            + " join events e on e.msg=m.id "
+            + CONDITIONS
+            + """ and m.p=%s and m.id=any(%s) and e.id=any(%s)""",
+            (
+                POL,
+                now(),
+                [data["u"]],
+                data["p"],
+                ids,
+                [result["event"]] if media else [m["event"] for m in result["items"]],
+            ),
+        )
+        valid = {(r["id"], r["event"]): r for r in rows}
+        if media:
+            row = valid.get((data["id"], result["event"]))
+            if not row or not row["media"] or row["saved"]:
+                raise PermissionError
+            value = dec(row["media"])
+            if value[0] != result["kind"] or (len(value) > 2 and value[2]):
+                raise PermissionError
+            return result["mime"], raw
+        items = []
+        for item in result["items"]:
+            row = valid.get((item["id"], item.pop("event")))
+            if not row or row["t"] != item["t"] or (row["author"] == data["u"]) != item["out"]:
+                continue
+            if item["kind"]:
+                value = dec(row["media"]) if row["media"] else None
+                if (
+                    not value
+                    or value[0] != item["kind"]
+                    or row["saved"]
+                    or (len(value) > 2 and value[2])
+                    or not row["media_since"]
+                    or row["media_since"] > row["t"]
+                ):
+                    item["locked"] = True
+            items.append(item)
+        return "application/json", json.dumps(
+            dict(result, items=items), ensure_ascii=False
+        ).encode()
+
+
 def serve(env, demo):
     path = env["PATH_INFO"].removeprefix("/") or "index.html"
     if env["REQUEST_METHOD"] == "GET" and (
         path in STATIC or (demo and re.fullmatch(r"demo\.js|demo/(?:\d+\.webp|lake\.wav)", path))
     ):
         body = (ROOT / path).read_bytes()
+        if path == "index.html" and not demo and READER.is_socket():
+            body = body.replace(b"<body>", b'<body data-drive="1">')
         if demo and path == "index.html":
             body = body.replace(b"<body>", b'<body data-demo="1">')
         return mimetypes.guess_type(path)[0] or "application/octet-stream", body
@@ -255,6 +358,8 @@ def serve(env, demo):
         con.execute("set transaction read only")
         con.execute("set local statement_timeout='5s'")
         result = query(con, data)
+    if data["op"] in ("drive", "drive_media"):
+        return drive_response(data)
     if data["op"] == "avatar":
         return "image/jpeg", thumbnail(result, now() // 3600)
     if data["op"] == "media":

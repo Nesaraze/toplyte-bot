@@ -128,6 +128,10 @@ export function demo({ op, u, p, before }) {
     }));
   }
   if (u >= 804231657) u = 1 + (((u - 804231657) / 62513791) % 3);
+  if (op === "drive") {
+    const items = historyFor(u, p).slice(1);
+    return { items, more: false, at: items[0].t, version: "demo" };
+  }
   if (op === "accounts")
     return accounts.map((a) => {
       const list = demo({ op: "chats", u: a.u });
