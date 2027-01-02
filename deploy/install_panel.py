@@ -18,6 +18,7 @@ import socket
 import stat
 import subprocess
 import tempfile
+from os import getuid
 from pathlib import Path
 
 REPO = Path("/opt/toplyte-spy")
@@ -29,6 +30,7 @@ PANEL = "toplyte-panel.service"
 SITE = Path("/etc/nginx/sites-enabled/zz-toplyte-panel.conf")
 WEB = Path("/var/www/toplyte-acme")
 HOOK = Path("/etc/letsencrypt/renewal-hooks/deploy/toplyte-panel")
+LIVE = Path("/etc/letsencrypt/live")
 SETTINGS = ENV.with_name("panel.env")
 DROP = UNITS / f"{BOT}.d/90-panel.conf"
 DROP_DATA = f"[Service]\nEnvironmentFile=-{SETTINGS}\n"
@@ -235,8 +237,14 @@ def install(host, requested):
             "systemctl", "list-unit-files", "--no-legend", "--no-pager"
         ):
             raise ValueError("Port 8765 or panel service already in use")
-    if (Path("/etc/letsencrypt/live") / host).exists() and not SITE.exists():
-        raise ValueError("Existing unmanaged certificate, check before installing")
+    # A certificate left behind by a removed panel is reused: Certbot only
+    # reissues it when it is close to expiry. Any other existing certificate
+    # means an unrelated setup on this subdomain, so stop and ask a human.
+    live = LIVE / host
+    if not SITE.exists() and (live.exists() or live.is_symlink()):
+        if live.is_symlink() or not live.is_dir() or live.stat().st_uid not in (0, getuid()):
+            raise ValueError("Existing unmanaged certificate, check before installing")
+        run("certbot", "certificates", "--cert-name", host)
     stage("Gunicorn")
     run(
         PYTHON,
