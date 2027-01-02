@@ -6,6 +6,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
+    <meta name="color-scheme" content="light dark" />
     <title>Toplyte · Архив сообщений</title>
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
@@ -28,14 +29,23 @@
         <div class="wrap">
           <div class="heading">
             <h1>Пользователи</h1>
-            <span id="total"></span><span class="spacer"></span>
-            <label class="search" id="lookupWrap"
+            <span id="total"></span><span class="spacer"></span
+            ><button class="icon" id="theme" title="Тема"></button
+            ><label class="search" id="lookupWrap"
               ><input
                 type="search"
                 id="lookup"
                 aria-label="Никнейм или ID"
                 placeholder="Поиск по никнейму или ID"
             /></label>
+          </div>
+          <div class="roster" id="dashRoster">
+            <div class="toolbar">
+              <h3>Дашборд по всем аккаунтам</h3>
+              <span class="spacer"></span>
+              <div id="dashRange" class="pills"></div>
+            </div>
+            <div class="dash" id="dash"></div>
           </div>
           <div class="roster">
             <div class="toolbar">
@@ -68,24 +78,46 @@
                   type="search"
                   id="findText"
                   aria-label="Поиск по всем сообщениям"
-                  placeholder="Поиск по всем сообщениям архива"
+                  placeholder="Поиск по фразе или нику в архиве"
               /></label>
-              <input
-                type="date"
-                id="findDate"
-                aria-label="Дата сообщения"
-                title="Дата сообщения"
-              />
               <label class="sort"
                 ><select id="findKind" aria-label="Тип сообщений">
                   <option value="all">Все сообщения</option>
+                  <option value="media">Только медиа</option>
+                  <option value="text">Только текст</option>
                   <option value="photo">Фото</option>
                   <option value="video">Видео</option>
+                  <option value="video_note">Кружки</option>
                   <option value="voice">Голосовые</option>
                   <option value="edited">Изменённые</option>
                   <option value="deleted">Удалённые</option>
                 </select></label
               >
+              <div class="range">
+                <input
+                  type="date"
+                  id="findFrom"
+                  aria-label="Дата с"
+                  title="Дата с"
+                /><span>—</span
+                ><input
+                  type="date"
+                  id="findTo"
+                  aria-label="Дата по"
+                  title="Дата по (включительно)"
+                />
+              </div>
+              <div class="pills" id="findPresets">
+                <button data-preset="0">Сегодня</button
+                ><button data-preset="7">7 дней</button
+                ><button data-preset="30">30 дней</button>
+              </div>
+              <button
+                class="icon"
+                id="exportSearch"
+                data-action="exportSearch"
+                title="Скачать результаты в CSV"
+              ></button>
             </div>
             <div id="hits"></div>
             <button id="moreHits" hidden>Показать ещё</button>
@@ -93,7 +125,8 @@
           <p class="legend">
             Активность — последнее сообщение в архиве. Сегодня — отправленные
             сообщения с 00:00 МСК. Поиск идёт по всему архиву всех аккаунтов,
-            включая переписки, правки и удалённые сообщения.
+            включая переписки, правки и удалённые сообщения. Даты и время — МСК
+            (UTC+3).
           </p>
         </div>
       </section>
@@ -108,7 +141,15 @@
             <path d="m16.7 19.5 6.7-7-9.8 5.4" fill="#b5a6ff" /></svg
           >Toplyte<span class="badge">Архив</span>
         </header>
-        <button id="returnUsers" data-action="account">Пользователи</button>
+        <div class="acctop">
+          <button id="returnUsers" data-action="account">Пользователи</button>
+          <button
+            id="accountStats"
+            class="icon"
+            data-action="accountStats"
+            title="Статистика аккаунта"
+          ></button>
+        </div>
         <button id="account" class="row"></button>
         <div class="title">
           <h1>Диалоги</h1>
@@ -127,11 +168,13 @@
           ><button data-tab="star">Избранные</button>
         </nav>
         <div id="chats"></div>
+        <button id="moreChats" hidden>Показать ещё диалоги</button>
         <footer id="status"></footer>
       </aside>
       <section id="thread">
         <header id="top"></header>
         <div id="filters" hidden></div>
+        <div id="newer" hidden></div>
         <div id="history"></div>
         <footer id="readonly"></footer>
       </section>
@@ -139,5 +182,6 @@
     </main>
     <dialog id="modal"></dialog>
     <div role="status" id="notice" hidden></div>
+    <button id="fresh" hidden></button>
   </body>
 </html>
