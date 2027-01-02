@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -256,6 +257,10 @@ def test_install_checks_user_and_writes_isolated_units(state, monkeypatch):
     assert ("enable", "--now", "toplyte-ops.timer") in calls
     assert (state / "ops.enabled").is_file()
     assert ops.BIN.read_bytes() == Path(ops.__file__).read_bytes()
+    # An installed earlier build of this helper (with MARKER) is replaceable.
+    ops.BIN.write_bytes(ops.MARKER + b"\nold rotation build")
+    ops.install(repo)
+    assert ops.BIN.read_bytes() == Path(ops.__file__).read_bytes()
     ops.BIN.write_bytes(b"foreign")
     with pytest.raises(ValueError, match="differs"):
         ops.install(repo)
@@ -399,3 +404,178 @@ def test_overdue_audit_and_recovery(b):
     assert len(incident_jobs(b)) == 1
     monitoring.monitor_inventory(b, dict(at=b.clock[0], checked=old))
     assert "00:03:00" in incident_jobs(b)[1]
+
+
+def test_retention_drops_only_verified_old_batches(state, monkeypatch):
+    local = ops.LOCAL
+    now = datetime.now(local)
+    latest = hashlib.sha256(b"latest").hexdigest()
+    (state / "target").write_text("remote:folder/Archive-v29\n" + latest + "  latest.json\n")
+
+    def name(day, hour=12):
+        stamp = datetime(day.year, day.month, day.day, hour, tzinfo=local)
+        return stamp.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + "a" * 64 + ".zip"
+
+    def bundle(day):
+        # Same shape as daily(): the covered UTC+3 date plus the outer SHA-256.
+        return {"Name": f"{day}-" + "b" * 64 + ".zip", "Size": 10}
+
+    today = now.date()
+    days = {n: today - timedelta(days=n) for n in (1, 3, 20, 40)}
+    files = [{"Name": name(days[n]), "Size": 100 + n} for n in days] + [
+        {"Name": "ignore"},
+        {"Name": "0" * 64 + ".zip"},
+        {"Name": name(today)},
+    ]
+    daily = [
+        bundle(days[3]),
+        bundle(days[20]),
+        {"Name": "20200101-" + "c" * 64 + ".zip"},
+    ]  # old style
+    listing = {"Changes": files, "Daily": daily}
+    deleted = []
+
+    def rc(action, path, *args):
+        if action == "lsjson":
+            return json.dumps(listing[path.rsplit("/", 1)[1]])
+        if action == "about":
+            return '{"free":100,"total":200}'
+        return b"latest" if path.endswith("LATEST.json") else b""
+
+    def cmd(*args, timeout=60, cwd=None):
+        deleted.append(args)
+        return b""
+
+    monkeypatch.setattr(ops, "rc", rc)
+    monkeypatch.setattr(ops, "cmd", cmd)
+    # The batch in the current receipt is never deleted, even when it is old.
+    ops.store(state / "minute.json", dict(sha="a" * 64, at=1))
+    report = ops.retention()
+    assert report["removed"] == 0 and not deleted
+    (state / "minute.json").unlink()
+    # Days 1 and 3 are recent, day 40 has no daily bundle, only day 20 rotates.
+    report = ops.retention()
+    assert report["removed"] == 1 and report["freed"] == 120
+    assert report["days"] == 14 and report["deferred"] == 0 and report["unverified"] == 1
+    (call,) = deleted
+    assert "delete" in call and "--drive-use-trash=false" in call
+    tmp = call[call.index("--files-from-raw") + 1]
+    assert Path(tmp).name == "names"
+    names = state / "retention-days"
+    names.write_text("30\n")
+    deleted.clear()
+    assert ops.retention_days() == 30
+    assert ops.retention()["removed"] == 0 and not deleted
+    names.write_text("3\n")
+    assert ops.retention_days() == 14
+    names.write_text("off\n")
+    deleted.clear()
+    report = ops.retention()
+    assert report == dict(at=report["at"], days=0) and not deleted
+    names.write_text("21\n")
+    assert ops.retention_days() == 21
+    names.unlink()
+    assert ops.retention_days() == 14
+
+    # Without Daily the newest old day is kept and nothing is deleted.
+    def missing(action, path, *args):
+        if path.endswith("/Daily"):
+            raise ops.Failure("rclone_lsjson_3")
+        return rc(action, path, *args)
+
+    monkeypatch.setattr(ops, "rc", missing)
+    report = ops.retention()
+    assert report["removed"] == 0 and report["unverified"] == 2 and not deleted
+
+    # Only an explicit allowlist reaches rclone and one run is bounded.
+    monkeypatch.setattr(ops, "rc", rc)
+    monkeypatch.setattr(ops, "RETENTION_LIMIT", 1)
+    daily.append(bundle(days[40]))
+    (state / "retention-days").write_text("\n")
+    deleted.clear()
+    report = ops.retention()
+    assert report["removed"] == 1 and report["deferred"] == 1 and report["unverified"] == 0
+    (call,) = deleted
+    assert call[5] == "delete" and call[6].endswith("Archive-v29/Changes")
+
+
+def test_retention_status_page_and_supervise(state, b, monkeypatch):
+    setup(b)
+    for name in ("minute.enabled", "ops.enabled"):
+        (state / name).touch()
+
+    def tr(text):
+        return text.split("|")[0]
+
+    assert "нет данных" in monitoring.retention(tr) or "no data" in monitoring.retention(tr)
+    now = b.clock[0]
+    ops.store(
+        state / "retention.json",
+        dict(
+            at=now,
+            attempt=now,
+            days=14,
+            cutoff=now - 14 * 86400,
+            removed=42,
+            freed=5 * 2**20,
+            deferred=3,
+            unverified=2,
+        ),
+    )
+    text = monitoring.retention(tr)
+    assert "14" in text and "42" in text and "5.0 MiB" in text
+    assert "3" in text and "2" in text
+    ops.store(state / "retention.json", dict(attempt=now, error=True, reason="daily_missing"))
+    text = monitoring.retention(tr)
+    assert "daily" in text.lower() or "Daily" in text
+    ops.store(state / "retention.json", dict(attempt=now - 10000, days=14, removed=1, freed=0))
+    assert "⚠️" in monitoring.retention(tr)
+
+    # A failed rotation raises one alert per hour, not on every tick.
+    ops.store(
+        state / "retention.json", dict(attempt=b.clock[0], error=True, reason="daily_missing")
+    )
+    b.tick()
+    b.tick()
+    assert b.val("select count(*) from alerts where k='retention_failed'") == 1
+
+    # Old ZIPs that stay because Daily is missing trigger a reminder, not silence.
+    ops.store(
+        state / "retention.json",
+        dict(attempt=b.clock[0], days=14, removed=0, freed=0, deferred=0, unverified=2),
+    )
+    b.clock[0] += 60
+    monitoring.notify(b)
+    assert b.val("select count(*) from alerts where k='retention_blocked'") == 1
+    b.clock[0] += 10000
+    ops.store(state / "retention.json", {})
+    b.q("delete from alerts where k='retention_blocked'")
+    monitoring.notify(b)
+    assert not b.val("select 1 from alerts where k='retention_blocked'")
+
+
+def test_supervise_rotates_only_after_successful_audit(state, monkeypatch):
+    now = 1800000000
+    (state / "minute.enabled").touch()
+    runs = []
+    audit = [dict(at=now, checked=now, count=1, size=1)]
+
+    def failing():
+        raise ops.Failure("no_receipt")
+
+    monkeypatch.setattr(ops, "release", lambda repo: dict(state="current"))
+    monkeypatch.setattr(ops, "system", lambda *a: "active")
+    monkeypatch.setattr(ops, "retention", lambda: runs.append(1) or dict(at=now, days=14))
+    monkeypatch.setattr(ops, "history", lambda: None)
+    monkeypatch.setattr(ops, "audit_drive", lambda: audit[0])
+    monkeypatch.setattr(ops.time, "time", lambda: now)
+    ops.supervise(state)
+    assert len(runs) == 1 and ops.read(state / "retention.json")["days"] == 14
+    monkeypatch.setattr(ops.time, "time", lambda: now + 600)
+    ops.supervise(state)
+    assert len(runs) == 1  # At most hourly, and the audit slot changed.
+    monkeypatch.setattr(ops, "audit_drive", failing)
+    monkeypatch.setattr(ops.time, "time", lambda: now + 7200)
+    ops.supervise(state)
+    assert len(runs) == 1
+    assert ops.read(state / "inventory.json")["error"]
