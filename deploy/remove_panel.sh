@@ -1,10 +1,16 @@
 #!/bin/sh
 # Retire the optional Mini App installed by releases 41-44, not the backup jobs.
+# Never run this where the new read-only panel (038) is installed: it removes
+# a service and a site that the new installer owns with the same names.
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 [ "$(id -u)" = 0 ] || exit 1
 cd /opt/toplyte-spy
 [ -f 027.sql ] && [ ! -e panel_server.py ] || exit 1
+if [ -f 038.sql ]; then
+    echo 'The new read-only panel is installed; remove it manually instead.' >&2
+    exit 1
+fi
 units=/etc/systemd/system
 panel=toplyte-panel.service
 socket=toplyte-drive-reader.socket

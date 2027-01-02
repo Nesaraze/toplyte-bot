@@ -270,6 +270,8 @@ class Bot(Admin):
                 act = ["claim", arg[5:]]
             elif cmd == "replytest" and self.admin:
                 act = ["replytest"]
+            elif cmd == "panel" and not m.get("forward_origin"):
+                act = ["panel"]
             elif cmd == "start" and arg.startswith("chat_"):
                 act = ["stale"]
             elif cmd:

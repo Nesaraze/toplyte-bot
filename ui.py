@@ -50,6 +50,7 @@ HIDDEN = {
     "ads",
     "help",
     "meta",
+    "panel",
 }
 MENU = dict(
     start="Главная|Home",
@@ -72,6 +73,7 @@ MENU = dict(
     keywords="Слова|Keywords",
     storage="Хранилище|Storage",
     backup="Бэкап|Backup",
+    panel="Панель|Web panel",
     cancel="Отмена|Cancel",
 )
 TERMS = "Пробный доступ предоставляется один раз при первом подключении, если он включён. Месячный GOLD продлевается каждые 30 дней при подтверждении в Telegram. Отмена в разделе «Мои звёзды». Пропущенные события восстановить нельзя. Споры и возвраты через /paysupport.|If enabled, a trial is granted once at first connection. Monthly GOLD renews every 30 days when confirmed. Cancel in My Stars. Missed events cannot be recovered. Disputes and refunds via /paysupport."
@@ -833,6 +835,10 @@ class UI(Archive):
             return self.storage()
         if k == "backup":
             return self.backup()
+        if k == "panel":
+            from panel_access import panel as web_panel
+
+            return web_panel(self, a)
         if k == "admin" and self.role:
             return self.panel(*a)
         if k == "languages":
