@@ -60,7 +60,37 @@ PostgreSQL, а не папки Google Drive, не меняет ни сообще
   заменены инициалами. В демо использованы иллюстративные фото Pexels,
   синтезированный звук природы, шрифт Inter и иконки Lucide (лицензии в `panel/`).
 
-### Подключение на сервере
+### Установка панели на Ubuntu с настроенным Nginx и Certbot
+
+При стандартной установке в `/opt/toplyte-spy` с root-владельцем кода и `.venv`,
+действующим аккаунтом Certbot, каталогом `sites-enabled` и прямыми A/AAAA
+на этот VPS вместо ручных шагов ниже можно выполнить от root (замените имя):
+
+```bash
+cd /opt/toplyte-spy && git pull --ff-only origin main && /usr/bin/python3 -I deploy/install_panel.py archive.example.org
+```
+
+Если в `ADMIN_IDS` несколько владельцев, укажите `--owner` и числовой ID одного
+из них. Программа не выбирает первого автоматически. Не отправляйте `bot.env`.
+Установщик проверит DNS, конфликты сайта, Gunicorn, HTTP-01 и сертификат,
+включит `certbot.timer`, добавит отдельные `zz-toplyte-panel.conf` и
+`toplyte-panel.service`. Nginx перечитывает конфигурацию после `nginx -t`;
+при ошибке проверки сайта восстанавливается его предыдущее состояние.
+В том числе проверяются HTTPS с локальным разрешением имени и отказ API без входа.
+Только после этих проверок подключается `/etc/toplyte-spy/panel.env` через
+`toplyte-spy.service.d/90-panel.conf` и перезапускается бот (миграция `026.sql`).
+Повторный запуск с теми же параметрами допустим. Финальная проверка — `/panel`
+в личном чате и открытие архива через Telegram, не через обычную ссылку.
+
+Отключение: остановите и отключите `toplyte-panel.service`, уберите только
+созданный установщиком `90-panel.conf` из `/etc/systemd/system/toplyte-spy.service.d/`,
+выполните `systemctl daemon-reload` и перезапустите `toplyte-spy.service`.
+Уберите `/etc/nginx/sites-enabled/zz-toplyte-panel.conf`, затем выполните
+`nginx -t && systemctl reload nginx`. Удалите хук
+`/etc/letsencrypt/renewal-hooks/deploy/toplyte-panel` и проверьте сертификаты
+в `certbot certificates` перед отключением продления **только** поддомена.
+
+### Ручное подключение на сервере
 
 Для стандартной установки из раздела ниже. Нужен отдельный поддомен с DNS на
 сервер и действующим HTTPS. Изменения включаются **вручную**. После обновления

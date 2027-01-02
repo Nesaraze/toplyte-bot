@@ -1,0 +1,111 @@
+from pathlib import Path
+
+import pytest
+
+from deploy import install_panel as ip
+
+HOST = "archive.example.org"
+
+
+def test_owner_id():
+    assert ip.owner_id('BOT_TOKEN=hidden\nADMIN_IDS="123"\n', None) == "123"
+    assert ip.owner_id("ADMIN_IDS='42, 123'", "42") == "42"
+    for ids, uid in [
+        ("123,42", None),
+        ("123", "42"),
+        ("$(pwd)", None),
+        ("", None),
+        ("3\nADMIN_IDS=5", None),
+    ]:
+        with pytest.raises(ValueError):
+            ip.owner_id("ADMIN_IDS=" + ids, uid)
+
+
+def test_check_dns():
+    ip.validate_domain(HOST, {"1"}, {"1", "2"})
+    for name in ("example.org", "archive.example.org;", "bad name.example.org", "../x.example.org"):
+        with pytest.raises(ValueError):
+            ip.validate_domain(name, {"1"}, {"1"})
+    for addresses in (set(), {"2"}, {"1", "2"}):
+        with pytest.raises(ValueError):
+            ip.validate_domain(HOST, addresses, {"1"})
+
+
+def test_site():
+    http = ip.site(HOST, False)
+    https = ip.site(HOST, True)
+    assert "return 404" in http and "proxy_pass" not in http
+    for text in (http, https):
+        assert f"server_name {HOST};" in text and "acme-challenge" in text
+        assert "default_server" not in text
+    assert "proxy_pass http://127.0.0.1:8765;" in https
+    assert (
+        "proxy_cache off" in https and "return 301 https://archive.example.org$request_uri" in https
+    )
+    compile(ip.READINESS, "readiness", "exec")
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch):
+    for key in ("SITE", "ENV", "SETTINGS", "DROP", "HOOK", "UNITS", "WEB"):
+        monkeypatch.setattr(ip, key, tmp_path / key)
+    monkeypatch.setattr(ip, "REPO", Path(ip.__file__).resolve().parents[1])
+    monkeypatch.setattr(ip.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(ip, "trusted", Path.read_text)
+    monkeypatch.setattr(
+        ip.socket, "getaddrinfo", lambda *_: [(None, None, None, None, ("192.0.2.1", 80))]
+    )
+    ip.ENV.write_text("ADMIN_IDS=42\nBOT_TOKEN=secret")
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "ip":
+            return '[{"addr_info":[{"local":"192.0.2.1"}]}]'
+        if args == ("nginx", "-T"):
+            return "include /etc/nginx/sites-enabled/*;\n" + (
+                ip.SITE.read_text() if ip.SITE.exists() else ""
+            )
+        if args[0] == "curl":
+            if "acme-challenge" in args[-1]:
+                return "toplyte"
+            if "/api" in args[-1]:
+                return "403"
+            return (ip.REPO / "panel/index.html").read_text()
+        return ""
+
+    monkeypatch.setattr(ip, "run", run)
+    return calls
+
+
+def test_install_retry_and_no_env_writes(host):
+    for _ in range(2):
+        ip.install(HOST, None)
+        assert ip.ENV.read_text() == "ADMIN_IDS=42\nBOT_TOKEN=secret"
+        assert ip.SITE.read_text() == ip.site(HOST, True)
+        assert "PANEL_OWNER_ID=42" in ip.SETTINGS.read_text()
+        assert ip.SETTINGS.stat().st_mode & 0o777 == 0o600
+        assert "secret" not in str(host)
+        assert ("systemctl", "restart", "nginx") not in host
+        assert ("systemctl", "restart", ip.BOT) in host
+    ip.SITE.write_text("another site")
+    with pytest.raises(ValueError):
+        ip.install(HOST, None)
+    assert ip.SITE.read_text() == "another site"
+
+
+def test_probe_failure_keeps_bot_untouched(host, monkeypatch):
+    monkeypatch.setattr(ip, "curl", lambda h, p, path, *args: "toplyte" if p == 80 else "bad")
+    with pytest.raises(ValueError, match="HTTPS"):
+        ip.install(HOST, None)
+    assert ip.SITE.read_text() == ip.site(HOST, False)
+    assert not ip.DROP.exists()
+    assert ("systemctl", "restart", ip.BOT) not in host
+
+
+def test_probe_rejects_public_api(monkeypatch):
+    monkeypatch.setattr(
+        ip, "curl", lambda *args: '<script type="module" src="/app.js"' if args[2] == "/" else "200"
+    )
+    with pytest.raises(ValueError, match="403"):
+        ip.verify_web(HOST)
