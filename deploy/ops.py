@@ -1,5 +1,7 @@
 """Root-owned operations task. No application imports, tokens or bot commands."""
 
+# toplyte-ops rotation
+
 import hashlib
 import json
 import os
@@ -18,12 +20,13 @@ from pathlib import Path
 
 STATE = Path("/var/lib/spy-drive-status")
 PRIVATE = Path("/var/lib/toplyte-maintenance")
+MARKER = b"# toplyte-ops rotation"
 RUNTIME = Path("/run/toplyte-spy")
 UNITS = Path("/etc/systemd/system")
 BOT = "toplyte-spy.service"
 TASK = "toplyte-ops"
 PRIOR_OPS = "04e60147017353c1cfe5909da9280023b260fd867bdc303d862b01e2042dbb9a"
-PREVIOUS = "ceea4548be236dccadbe0243b2a86022d1b8f160b9c711791ee95c8b3c5c3f15"
+PREVIOUS = "0be8e67640b92628422f505fb3a36d498668284fce3ef18dbd8661b83c9c8691"
 BIN = Path("/usr/local/sbin/toplyte-ops.py")
 CONFIG = Path("/etc/shop-bot-rclone.conf")
 ENV = Path("/etc/toplyte-spy/bot.env")
@@ -383,6 +386,11 @@ def periodic(name, seconds, action):
     store(path, dict(data, attempt=now))
 
 
+def inv_ok(path):
+    data = read(path)
+    return bool(data.get("at")) and not data.get("error")
+
+
 def uptime():
     return float(Path("/proc/uptime").read_text().split()[0])
 
@@ -406,6 +414,9 @@ def supervise(repo):
             if system("show", timer, "-p", "ActiveState", "--value") == "failed":
                 system("restart", timer)
         periodic("inventory", 600, audit_drive)
+        # Rotate old minute ZIPs only after the audit confirmed what is on Drive.
+        if inv_ok(STATE / "inventory.json"):
+            periodic("retention", 3600, retention)
         history()
 
 
@@ -590,6 +601,122 @@ def day_items(remote, day):
     ]
 
 
+# Minute ZIPs pile up in Changes and consume the Drive quota. Days whose
+# verified Daily bundle already exists are dropped after this many days.
+RETENTION_DAYS = 14
+RETENTION_LIMIT = 500
+
+
+def retention_days():
+    # An owner may tune the window without reinstalling; only 7..30 days count.
+    try:
+        text = (STATE / "retention-days").read_text().strip()
+    except OSError:
+        return RETENTION_DAYS
+    if text in ("off", "0"):
+        return 0
+    if text.isdigit() and 7 <= int(text) <= 30:
+        return int(text)
+    return RETENTION_DAYS
+
+
+def daily_day(name):
+    # daily() names a bundle "<UTC+3 date>-<sha>.zip", the date it covers.
+    if not isinstance(name, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-f0-9]{64}\.zip", name
+    ):
+        return None
+    try:
+        return datetime.strptime(name[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def daily_days(remote):
+    # Only days with a completed, non-empty Daily bundle are safe to rotate.
+    try:
+        files = json.loads(rc("lsjson", remote + "/Daily", "--files-only", "--max-depth", "1"))
+    except Failure as exc:
+        if str(exc) == "rclone_lsjson_3":
+            return set()  # No bundle yet: nothing in Changes is safe to drop.
+        raise
+    days = set()
+    for item in files:
+        day = daily_day(item["Name"])
+        if day and type(item.get("Size")) is int and item["Size"] > 0:
+            days.add(day)
+    return days
+
+
+def drop_batches(remote, names):
+    # Explicit allowlisted names only, bypassing the Drive trash: otherwise the
+    # quota stays consumed for another 30 days.
+    if len(names) != len(set(names)) or not all(is_batch(name) for name in names):
+        raise Failure("invalid_listing")
+    with tempfile.TemporaryDirectory(dir=PRIVATE) as tmp:
+        listing = Path(tmp) / "names"
+        listing.write_text("\n".join(names) + "\n")
+        command = (
+            "/usr/bin/rclone",
+            "--config",
+            CONFIG,
+            "--retries",
+            "2",
+            "delete",
+            remote + "/Changes",
+            "--files-from-raw",
+            str(listing),
+            "--drive-use-trash=false",
+        )
+        try:
+            cmd(*command, timeout=900)
+        except subprocess.TimeoutExpired:
+            raise Failure("retention_timeout") from None
+
+
+def retention():
+    remote = destination()
+    days = retention_days()
+    if not days:
+        return dict(at=int(time.time()), days=0)
+    cutoff = local_day(time.time()) - timedelta(days=days)
+    bundles = daily_days(remote)
+    # The receipt is what audit_drive verifies: its ZIP must stay in Changes.
+    receipt = read(STATE / "minute.json").get("sha")
+    files = json.loads(rc("lsjson", remote + "/Changes", "--files-only", "--max-depth", "1"))
+    old, unverified = [], set()
+    for item in files:
+        name = item.get("Name")
+        if not isinstance(name, str) or not is_batch(name):
+            continue
+        if isinstance(receipt, str) and name.endswith("-" + receipt + ".zip"):
+            continue
+        try:
+            created = datetime.strptime(name[:16], "%Y%m%dT%H%M%S%z")
+        except (ValueError, OverflowError):
+            continue  # A name that is not a date is never deleted.
+        day = local_day(created.timestamp())
+        if day >= cutoff:
+            continue
+        if day not in bundles:
+            unverified.add(day)
+            continue
+        old.append(item)
+    old.sort(key=lambda f: f["Name"])
+    batch = old[:RETENTION_LIMIT]
+    if batch:
+        drop_batches(remote, [f["Name"] for f in batch])
+    return dict(
+        at=int(time.time()),
+        days=days,
+        cutoff=int(datetime.combine(cutoff, datetime.min.time(), LOCAL).timestamp()),
+        removed=len(batch),
+        freed=sum(f["Size"] for f in batch if type(f.get("Size")) is int),
+        deferred=len(old) - len(batch),
+        unverified=len(unverified),
+    )
+
+
 def daily():
     day = local_day(time.time()) - timedelta(days=1)
     remote = destination()
@@ -623,10 +750,11 @@ def install(repo):
     if not all(Path("/usr/bin", name).is_file() for name in ["pg_dump", "pg_restore"]):
         print("PostgreSQL tools missing: automatic updates will fail closed until installed.")
     service = UNITS / "toplyte-spy.service.d"
+    source = Path(__file__).read_bytes()
     files = {
         service / "80-toplyte-health.conf": DROPIN.encode(),
         **task_units(),
-        BIN: Path(__file__).read_bytes(),
+        BIN: source,
         UNITS / (TASK + ".service"): SERVICE.encode(),
         UNITS / (TASK + ".timer"): TIMER.encode(),
     }
@@ -638,7 +766,16 @@ def install(repo):
         current = path.read_bytes()
         if path == UNITS / (TASK + ".timer") and current == OLD_TIMER.encode():
             continue
-        if path == BIN and hashlib.sha256(current).hexdigest() in (PREVIOUS, PRIOR_OPS, UPGRADE):
+        # Replace a known prior helper, or an installed copy of an earlier build
+        # of this file (it carries MARKER) that has since been edited. A foreign
+        # program without the marker is still refused.
+        if path == BIN and (
+            hashlib.sha256(current).hexdigest() in (PREVIOUS, PRIOR_OPS, UPGRADE)
+            or (
+                MARKER in current
+                and hashlib.sha256(current).hexdigest() != hashlib.sha256(data).hexdigest()
+            )
+        ):
             continue
         if path == service / "80-toplyte-health.conf" and current == OLD_DROPIN.encode():
             continue

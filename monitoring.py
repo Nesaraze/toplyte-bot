@@ -10,6 +10,7 @@ import drive_status
 from core import LOCAL, now
 
 MEDIA_FIELDS = {"at", "converted", "reused", "retries", "failed", "missing", "deferred", "seconds"}
+RETENTION_FIELDS = {"days", "cutoff", "removed", "freed", "deferred", "unverified"}
 STATES = {
     "current": "актуально|current",
     "updated": "установлено|updated",
@@ -52,6 +53,7 @@ def read(name):
                         k in ("at", "attempt", "checked", "count", "size", "free", "total")
                         or (name == "media" and k in MEDIA_FIELDS)
                         or (name == "transfer" and k in TRANSFER_FIELDS)
+                        or (name == "retention" and k in RETENTION_FIELDS)
                     )
                     and type(v) is int
                     and 0 <= v < 2**64
@@ -137,6 +139,12 @@ def audit_reason(code):
         return f"Не удалось получить список ZIP ({code})|Cannot list ZIP files ({code})"
     if code.startswith("rclone_cat_zip_"):
         return f"Не удалось скачать ZIP для проверки ({code})|Cannot read ZIP for verification ({code})"
+    if code.startswith("rclone_delete_"):
+        return f"Не удалось удалить старые ZIP ({code})|Cannot delete old ZIPs ({code})"
+    if code == "daily_missing":
+        return "Не найден каталог Daily · чистка отложена|Daily folder missing · rotation postponed"
+    if code == "retention_timeout":
+        return "Превышено время ожидания удаления|Deletion timed out"
     return reasons.get(code, f"Ошибка проверки ({code})|Audit failed ({code})")
 
 
@@ -320,6 +328,46 @@ def playback_status(tr):
     return "\n".join(lines)
 
 
+def retention(tr):
+    d = read("retention")
+    if not d:
+        return tr("Ротация Changes · нет данных|Changes rotation · no data")
+    live = 0 <= now() - d.get("attempt", 0) <= 5400
+    lines = [
+        tr("Ротация Changes|Changes rotation")
+        + " · "
+        + stamp(d.get("attempt"))
+        + ("" if live else " ⚠️")
+    ]
+    if d.get("error"):
+        lines.append(
+            tr("⚠️ Ошибка ротации|⚠️ Rotation failed")
+            + " · "
+            + tr(audit_reason(d.get("reason", "unknown")))
+        )
+    elif d.get("days") == 0:
+        lines.append(tr("Ротация отключена|Rotation disabled"))
+    elif "days" in d:
+        lines.append(
+            tr("Хранить|Keep")
+            + f" · {d['days']} "
+            + tr("дн.|days")
+            + tr(" · удалено| · removed ")
+            + f"{d.get('removed', 0)} · {size_label(d.get('freed', 0))}"
+        )
+        if d.get("deferred"):
+            lines.append(
+                tr("Ожидает следующего запуска|Deferred to next run") + f": {d['deferred']}"
+            )
+        if d.get("unverified"):
+            lines.append(
+                tr("Без суточного пакета · не удаляется|No daily bundle · kept")
+                + f": {d['unverified']} "
+                + tr("дн.|days")
+            )
+    return "\n".join(lines)
+
+
 def inventory(tr):
     d = read("inventory")
     if not d:
@@ -437,6 +485,24 @@ def notify(bot):
     daily = read("daily")
     if daily.get("error") and 0 <= now() - daily.get("attempt", 0) < 3600:
         bot.alert("daily_failed", "Ошибка суточного архива: /gdrive|Daily archive failed: /gdrive")
+    rotation = read("retention")
+    if rotation.get("error") and 0 <= now() - rotation.get("attempt", 0) < 3600:
+        bot.alert(
+            "retention_failed",
+            "Не удалось удалить старые минутные ZIP: /gdrive|Cannot delete old minute ZIPs: /gdrive",
+        )
+    if (
+        not rotation.get("error")
+        and 0 <= now() - rotation.get("attempt", 0) < 7200
+        and rotation.get("days", 0) >= 7
+        and rotation.get("unverified")
+        and not rotation.get("removed")
+    ):
+        bot.alert(
+            "retention_blocked",
+            "Старые ZIP не удаляются: нет суточных пакетов Daily. /gdrive"
+            "|Old ZIPs are kept: no daily Daily bundles. /gdrive",
+        )
     inv = read("inventory")
     monitor_inventory(bot, inv)
     if "free" in inv:
@@ -477,6 +543,7 @@ def drive_page(bot, action):
         details = [
             drive_delta.summary(bot),
             inventory(tr),
+            retention(tr),
             playback_status(tr),
             transfer_status(tr),
         ]
