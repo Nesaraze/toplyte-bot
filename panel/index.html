@@ -11,7 +11,62 @@
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <main>
+    <main class="users">
+      <section id="directory">
+        <header class="mast">
+          <div class="wrap">
+            <div id="logotype"></div>
+            <div class="spacer"></div>
+            <span id="updated"></span
+            ><button
+              class="icon"
+              id="syncUsers"
+              title="Обновить список"
+            ></button>
+          </div>
+        </header>
+        <div class="wrap">
+          <div class="heading">
+            <h1>Пользователи</h1>
+            <span id="total"></span><span class="spacer"></span>
+            <label class="search" id="lookupWrap"
+              ><input
+                type="search"
+                id="lookup"
+                aria-label="Никнейм или ID"
+                placeholder="Поиск по никнейму или ID"
+            /></label>
+          </div>
+          <div class="roster">
+            <div class="toolbar">
+              <div id="groups"></div>
+              <label class="sort"
+                ><select id="order" aria-label="Сортировка">
+                  <option value="latest">По активности</option>
+                  <option value="joined">По регистрации</option>
+                  <option value="sent">По сообщениям</option>
+                  <option value="chats">По диалогам</option>
+                  <option value="name">По никнейму</option>
+                </select></label
+              >
+            </div>
+            <div class="columns">
+              <span>Пользователь</span><span>Регистрация</span
+              ><span title="Последнее сообщение в архиве, МСК">Активность</span
+              ><span class="number" title="Отправлено сегодня с 00:00 МСК"
+                >Сегодня</span
+              ><span class="number">Диалоги</span><span>Подключение</span
+              ><span>Архив</span>
+            </div>
+            <div id="people"><div class="empty">Загрузка…</div></div>
+            <button id="moreUsers" hidden></button>
+          </div>
+          <p class="legend">
+            Активность — последнее сообщение в архиве. Сегодня — отправленные
+            сообщения с 00:00 МСК.
+          </p>
+        </div>
+      </section>
       <aside id="sidebar">
         <header class="brand">
           <svg width="35" height="35" viewBox="0 0 36 36" fill="none">
@@ -23,6 +78,7 @@
             <path d="m16.7 19.5 6.7-7-9.8 5.4" fill="#b5a6ff" /></svg
           >Toplyte<span class="badge">Архив</span>
         </header>
+        <button id="returnUsers" data-action="account">Пользователи</button>
         <button id="account" class="row"></button>
         <div class="title">
           <h1>Диалоги</h1>

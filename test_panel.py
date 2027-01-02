@@ -47,7 +47,7 @@ def request(op="accounts", uid=3, status="200", **args):
     assert headers[0].startswith(status), headers[0]
     assert headers[1]["Cache-Control"] == "no-store"
     if status == "200":
-        return result if op == "media" else json.loads(result)
+        return result if op in ("media", "avatar") else json.loads(result)
     assert not result
 
 
@@ -142,3 +142,58 @@ def test_sharing_is_explicit_and_revocable(b, config):
     msg(b, 1, "/panel_stop")
     request("chats", u=1, status="403")
     assert request() == []
+
+
+def test_directory_metadata_is_not_authorization(b, config):
+    setup(b)
+    event(b, text="PRIVATE")
+    event(b, m=2, **{"from": {"id": 1}})
+    event(b, "edited_business_message", m=2, edit_date=now(), **{"from": {"id": 1}})
+    b.q("insert into handles values(1,%s,%s)", "a", enc("sample"))
+    request("directory", uid=1, status="403")
+    rows = request("directory")
+    assert {r["u"] for r in rows} == {1, 2, 3}
+    assert rows[0] == dict(
+        u=1,
+        joined=now(),
+        name="@sample",
+        sent=1,
+        chats=1,
+        latest=now(),
+        connected=True,
+        access="locked",
+    )
+    assert rows[1]["access"] == "offline" and not rows[1]["connected"]
+    for op in ("chats", "history", "media"):
+        request(op, u=1, p=2, id=1, status="403")
+    msg(b, 1, "/panel")
+    click(b, 1, "Разрешить на 30 дней")
+    assert request("directory")[0]["access"] == "open"
+    b.q("update users set blocked=true where u=1")
+    assert request("directory")[0]["access"] == "blocked"
+    b.q("update users set blocked=false where u=1")
+    b.clock[0] += 86400
+    assert request("directory")[0]["sent"] == 0
+    b.q("update msgs set expiry=%s", now())
+    row = next(r for r in request("directory") if r["u"] == 1)
+    assert row["access"] == "empty" and row["chats"] == 0 and row["latest"] is None
+    b.q("update users set blocked=true where u=3")
+    request("directory", status="403")
+
+
+def test_avatar_only_registered_users(b, config, monkeypatch):
+    calls = []
+
+    def photo(method, **args):
+        calls.append((method, args))
+        return {"photos": [[dict(file_id="x", width=64, height=64)]]}
+
+    panel.thumbnail.cache_clear()
+    monkeypatch.setattr(panel, "api", photo)
+    monkeypatch.setattr(panel, "media_bytes", lambda *args: (b"avatar", "image/jpeg", ".jpg"))
+    request("avatar", uid=1, u=1, status="403")
+    request("avatar", u=9, status="404")
+    for _ in range(2):
+        assert request("avatar", u=1) == b"avatar"
+    assert calls == [("getUserProfilePhotos", dict(user_id=1, limit=1))]
+    panel.thumbnail.cache_clear()

@@ -6,10 +6,13 @@ import json
 import mimetypes
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import parse_qsl
 
-from core import MEDIA, POL, admin_ids, api, db, dec, media_bytes, now
+from cryptography.fernet import InvalidToken
+
+from core import MEDIA, POL, admin_ids, api, day_start, db, dec, media_bytes, now
 
 ROOT = Path(__file__).with_name("panel")
 STATIC = {
@@ -68,10 +71,75 @@ def summary(row):
     )
 
 
+# Directory metadata is separate from SCOPE: membership never authorizes reading chats.
+def directory(con, viewer):
+    t = now()
+    rows = con.execute(
+        """
+        with activity as (
+            select m.u, max(m.t) latest, count(distinct m.p) chats,
+                count(*) filter (where m.author=m.u and m.t between %s and %s
+                    and exists(select 1 from events e where e.msg=m.id and e.k='new')) sent
+            from msgs m where m.expiry>%s group by m.u
+        )
+        select u.u, u.joined, h.username, act.latest, coalesce(act.chats,0) chats,
+               coalesce(act.sent,0) sent, l.c is not null connected,
+               case when u.blocked then 'blocked'
+                    when l.c is null then 'offline'
+                    when a.u is null or (u.u<>%s and g.u is null) then 'locked'
+                    when not exists(select 1 from msgs m where m.u=u.u and m.c=l.c
+                        and m.t>=a.since and m.expiry>%s) then 'empty'
+                    else 'open' end access
+        from users u left join handles h on h.u=u.u
+        left join activity act on act.u=u.u
+        left join links l on l.u=u.u and l.active
+        left join consent a on a.u=u.u and a.policy=%s
+        left join panel_access g on g.u=u.u and g.c=l.c and g.stamp=l.stamp
+            and g.viewer=%s and g.request is null and g.until_t>%s
+        order by act.latest desc nulls last, u.joined desc, u.u
+    """,
+        (day_start(t), t, t, viewer, t, POL, viewer, t),
+    )
+    users = []
+    for row in rows:
+        username = row.pop("username")
+        try:
+            name = dec(username) if username else None
+        except (ValueError, InvalidToken):
+            name = None
+        users.append(dict(row, name="@" + name if name else "ID " + str(row["u"])))
+    return users
+
+
+# Keep only small public Telegram profile thumbnails in worker memory, never on disk.
+@lru_cache(maxsize=128)
+def thumbnail(uid, hour):
+    photos = api("getUserProfilePhotos", user_id=uid, limit=1)["photos"]
+    if not photos or not photos[0]:
+        return b""
+    photo = min(photos[0], key=lambda f: f["width"] * f["height"])
+    if photo.get("file_size", 0) > 256 * 1024:
+        return b""
+    raw, mime, _ = media_bytes(api, dict(ref=photo["file_id"], saved=False), None)
+    return raw if mime == "image/jpeg" and len(raw) <= 256 * 1024 else b""
+
+
 def query(con, data):
     viewer = int(os.environ["PANEL_OWNER_ID"])
     if not con.execute("select 1 from users where u=%s and not blocked", (viewer,)).fetchone():
         raise PermissionError
+    op = data["op"]
+    if op == "directory":
+        return directory(con, viewer)
+    if op == "avatar":
+        uid = data["u"]
+        if (
+            type(uid) is not int
+            or not 0 < uid < 2**63
+            or not con.execute("select 1 from users where u=%s", (uid,)).fetchone()
+        ):
+            raise LookupError
+        return uid
     allowed = {viewer}
     allowed.update(
         row["u"]
@@ -80,7 +148,6 @@ def query(con, data):
             (viewer, now()),
         )
     )
-    op = data["op"]
     if op == "accounts":
         rows = con.execute(
             """select recent.*,h.username from (select m.u,count(*) messages,count(distinct m.p) chats,max(m.t) latest """
@@ -188,6 +255,8 @@ def serve(env, demo):
         con.execute("set transaction read only")
         con.execute("set local statement_timeout='5s'")
         result = query(con, data)
+    if data["op"] == "avatar":
+        return "image/jpeg", thumbnail(result, now() // 3600)
     if data["op"] == "media":
         kind, ref = result
         raw, mime, _ = media_bytes(api, dict(ref=ref, saved=False), None)

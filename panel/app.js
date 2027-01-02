@@ -104,6 +104,7 @@ function lock() {
   accounts = [];
   token = null;
   clearMedia();
+  clearFaces();
   modal.close();
   main.innerHTML =
     '<div class="empty">Откройте панель заново через команду /panel в Telegram.</div>';
@@ -123,7 +124,7 @@ async function api(op, params = {}) {
     throw Error("Нет доступа");
   }
   if (!r.ok) throw Error("Не удалось загрузить данные. Попробуйте ещё раз.");
-  return op === "media" ? r.blob() : r.json();
+  return op === "media" || op === "avatar" ? r.blob() : r.json();
 }
 const showError = (e) => notify(e.message);
 function clearMedia() {
@@ -353,7 +354,7 @@ async function switchTo(a) {
     stars = [];
   }
   $("#account").innerHTML =
-    avatar(a, 38) +
+    userAvatar(a) +
     `<span class="desc"><small>Аккаунт</small><strong>${esc(a.name)}</strong></span>${icon("chevrons-up-down")}`;
   await openChat(null, false);
   await refresh();
@@ -371,27 +372,163 @@ modal.onclose = () => {
 modal.onclick = (e) => {
   if (e.target === modal) modal.close();
 };
-function accountPicker() {
-  dialog(
-    "Аккаунты",
-    `<label class="search">${icon("search")}<input type="search" id="lookup" placeholder="Никнейм или ID"></label><div id="choices"></div>`,
-  );
-  const find = () => {
-    $("#choices").innerHTML =
-      accounts
-        .filter((a) =>
-          (a.name + " " + a.u)
-            .toLowerCase()
-            .includes($("#lookup").value.toLowerCase()),
-        )
-        .map(
-          (a) =>
-            `<button class="row" data-u="${a.u}" title="ID ${a.u}">${avatar(a, 40)}<div class="desc"><strong>${esc(a.name)}</strong><small>Диалоги: ${a.chats} · Сообщения: ${a.messages}</small></div>${account.u === a.u ? icon("check", "purple") : ""}</button>`,
-        )
-        .join("") || '<div class="empty">Ничего не найдено</div>';
+const directory = $("#directory");
+const stamp = (t) =>
+  t
+    ? new Date(t * 1000).toLocaleDateString("ru", {
+        timeZone: "Europe/Moscow",
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+      })
+    : "—";
+const faces = new Map();
+let group = "all",
+  limit = 30,
+  loadingFace = false,
+  scrollPosition = 0;
+function clearFaces() {
+  for (const src of faces.values()) if (src) URL.revokeObjectURL(src);
+  faces.clear();
+}
+// One thumbnail request at a time, only for visible rows. Never block opening a chat.
+async function thumbnails() {
+  if (demo || loadingFace || directory.hidden || document.hidden || !token)
+    return;
+  const el = [...directory.querySelectorAll("[data-face]")].find((e) => {
+    const r = e.getBoundingClientRect();
+    return r.bottom > 0 && r.top < innerHeight && !faces.has(+e.dataset.face);
+  });
+  if (!el) return;
+  const u = +el.dataset.face;
+  loadingFace = true;
+  try {
+    const blob = await api("avatar", { u });
+    if (!token) return;
+    const url = blob.size ? URL.createObjectURL(blob) : null;
+    faces.set(u, url);
+    const target = document.querySelector(`[data-face="${u}"]`);
+    if (target && url)
+      target.innerHTML = `<img alt="" class="avatar" src="${url}">`;
+  } catch {
+    faces.set(u, null);
+  } finally {
+    loadingFace = false;
+    setTimeout(thumbnails, 350);
+  }
+}
+function userAvatar(a) {
+  const face = faces.get(a.u);
+  return `<span data-face="${a.u}" class="portrait hue${a.u % 5}">${face ? `<img class="avatar" src="${face}" alt="">` : avatar(a, 44)}</span>`;
+}
+function userRow(a) {
+  const recent = a.latest
+    ? day(a.latest) === today()
+      ? "Сегодня"
+      : label(a.latest) === "Вчера"
+        ? "Вчера"
+        : stamp(a.latest)
+    : "";
+  const can = a.access === "open";
+  return `<button class="person ${can ? "available" : ""}" data-u="${a.u}">
+ <span class="identity">${userAvatar(a)}<span class="desc"><strong>${esc(a.name.startsWith("@") ? a.name : "Без никнейма")}</strong><small>ID ${a.u}</small></span></span>
+ <span class="registered">${stamp(a.joined)}</span>
+ <span class="recent">${recent ? `${recent}<small>${time(a.latest)}</small>` : "—"}</span>
+ <span class="number sent">${a.sent.toLocaleString("ru")}</span><span class="number dialogs">${a.chats.toLocaleString("ru")}</span>
+ <span class="connection ${a.connected ? "connected" : ""}"><i></i>${a.connected ? "Подключён" : "Отключён"}</span>
+ <span class="enter">${can ? "Диалоги " + icon("chevron-right") : icon("lock-keyhole") + (a.access === "empty" ? "Пусто" : a.access === "blocked" ? "Ограничен" : "Нет доступа")}</span></button>`;
+}
+function drawUsers() {
+  const text = $("#lookup").value.trim().toLowerCase();
+  const order = $("#order").value;
+  const groups = {
+    all: ["Все", () => true],
+    open: ["С доступом", (a) => a.access === "open"],
+    connected: ["Подключены", (a) => a.connected],
+    offline: ["Отключены", (a) => !a.connected],
   };
-  $("#lookup").oninput = find;
-  find();
+  const result = accounts.filter(
+    (a) =>
+      groups[group][1](a) && (a.name + " " + a.u).toLowerCase().includes(text),
+  );
+  result.sort((a, b) =>
+    order === "name"
+      ? a.name.localeCompare(b.name, "ru")
+      : (b[order] || 0) - (a[order] || 0) || b.joined - a.joined || a.u - b.u,
+  );
+  $("#total").textContent = accounts.length;
+  $("#groups").innerHTML = Object.entries(groups)
+    .map(
+      ([k, [name, accept]]) =>
+        `<button data-group="${k}" aria-pressed="${group === k}">${name}<b>${accounts.filter(accept).length}</b></button>`,
+    )
+    .join("");
+  $("#people").innerHTML =
+    result.slice(0, limit).map(userRow).join("") ||
+    '<div class="empty">Пользователей не найдено<br><button class="link" data-action="clearUsers">Сбросить фильтры</button></div>';
+  $("#moreUsers").hidden = limit >= result.length;
+  $("#moreUsers").textContent = `Показать ещё · ${result.length - limit}`;
+  thumbnails();
+}
+async function showUsers(manual = false) {
+  const entering = directory.hidden;
+  const n = ++req;
+  if (entering) {
+    account = null;
+    seq++;
+    await openChat(null, false);
+    directory.hidden = false;
+    main.classList.add("users");
+    if (accounts.length) drawUsers();
+    directory.scrollTop = scrollPosition;
+  }
+  $("#syncUsers").disabled = true;
+  try {
+    const data = await api("directory");
+    if (n !== req) return;
+    accounts = data;
+    drawUsers();
+    $("#updated").classList.remove("failed");
+    $("#updated").textContent =
+      (demo ? "Деморежим" : "Обновлено") +
+      " · " +
+      time(Date.now() / 1000) +
+      " МСК";
+    if (manual) notify("Пользователи обновлены");
+  } catch (e) {
+    if (n === req) {
+      $("#updated").classList.add("failed");
+      $("#updated").textContent = "Ошибка обновления";
+      if (!accounts.length)
+        $("#people").innerHTML =
+          '<div class="empty">Не удалось загрузить список. <button class="link" data-action="syncUsers">Повторить</button></div>';
+    }
+    throw e;
+  } finally {
+    if (directory.isConnected && n === req) $("#syncUsers").disabled = false;
+  }
+}
+function selectUser(a) {
+  if (!a) return;
+  if (a.access !== "open") {
+    const reason = {
+      locked:
+        "Владелец аккаунта может открыть /panel в личном чате с ботом и разрешить доступ на 30 дней. Без подтверждения переписка закрыта.",
+      offline:
+        "Нет активного подключения к боту. Для просмотра нужен подключённый аккаунт и разрешение владельца.",
+      blocked: "Доступ к аккаунту ограничен.",
+      empty:
+        "Доступ есть, но для текущего подключения пока нет сохранённых сообщений.",
+    };
+    return dialog(
+      a.name,
+      `<p class="reason">${reason[a.access]}</p><button class="link" data-action="dismiss">Понятно</button>`,
+    );
+  }
+  scrollPosition = directory.scrollTop;
+  directory.hidden = true;
+  main.classList.remove("users");
+  return switchTo(a);
 }
 async function preview(m) {
   if (!m || m.locked) return notify("Защищённое вложение недоступно");
@@ -436,7 +573,13 @@ async function click(e) {
   if (d.id) return preview(items.find((m) => m.id === +d.id));
   if (d.u) {
     modal.close();
-    return switchTo(accounts.find((a) => a.u === +d.u));
+    return selectUser(accounts.find((a) => a.u === +d.u));
+  }
+  if (d.group) {
+    group = d.group;
+    limit = 30;
+    drawUsers();
+    return;
   }
   if (d.tab) {
     tab = d.tab;
@@ -453,12 +596,20 @@ async function click(e) {
     return;
   }
   switch (d.action || el.id) {
-    case "account": {
-      const fresh = await api("accounts");
-      accounts = fresh;
-      accountPicker();
-      break;
-    }
+    case "account":
+      return showUsers();
+    case "syncUsers":
+      return showUsers(true);
+    case "moreUsers":
+      limit += 30;
+      drawUsers();
+      return;
+    case "clearUsers":
+      group = "all";
+      $("#lookup").value = "";
+      limit = 30;
+      drawUsers();
+      return;
     case "refresh":
       return refresh(true);
     case "back":
@@ -524,7 +675,24 @@ $("#filters").oninput = (e) => {
 $("#find").insertAdjacentHTML("afterbegin", icon("search"));
 $("#refresh").innerHTML = icon("refresh-cw");
 $("#readonly").innerHTML = icon("eye") + "Архив сообщений · Только чтение";
+$("#logotype").append($(".brand").cloneNode(true));
+$("#syncUsers").innerHTML = icon("refresh-cw");
+$("#returnUsers").insertAdjacentHTML("afterbegin", icon("arrow-left"));
+$("#lookupWrap").insertAdjacentHTML("afterbegin", icon("search"));
+$(".sort").insertAdjacentHTML("afterbegin", icon("sliders-horizontal"));
+$("#lookup").oninput = $("#order").onchange = () => {
+  limit = 30;
+  drawUsers();
+};
+directory.addEventListener("scroll", thumbnails, { passive: true });
 const timer = setInterval(() => {
+  if (
+    !document.hidden &&
+    !modal.open &&
+    !directory.hidden &&
+    !$("#syncUsers").disabled
+  )
+    showUsers().catch(showError);
   if (!document.hidden && !modal.open && !loading && account)
     refresh().catch(showError);
 }, 30000);
@@ -538,11 +706,6 @@ async function start() {
     if (!token || !Number.isFinite(expires) || expires <= 0) return lock();
     setTimeout(lock, Math.min(1800000, expires));
   }
-  accounts = await api("accounts");
-  if (!accounts.length) {
-    main.innerHTML = '<div class="empty">Нет доступных аккаунтов</div>';
-    return;
-  }
-  await switchTo(accounts[0]);
+  await showUsers();
 }
 start().catch(showError);
